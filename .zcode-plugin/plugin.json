@@ -1,0 +1,17 @@
+{
+  "name": "switchman",
+  "version": "0.1.0",
+  "description": "Switchman for ZCode：注册 compress / decompress / search_context / acp_status 四个工具，配合 magpie 网关插件 magpie-switchman 让模型自己写摘要、分层压缩上下文（策略取自 billion-context）",
+  "author": {
+    "name": "mrzturn"
+  },
+  "license": "MIT",
+  "keywords": ["context", "compression", "summary", "magpie", "switchman"],
+  "mcpServers": {
+    "switchman": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/server.mjs"]
+    }
+  }
+}
