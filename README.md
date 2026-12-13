@@ -1,6 +1,6 @@
 # Switchman for ZCode（magpie-switchman-zcode-plugin）
 
-一个 ZCode 插件，给模型注册四个上下文管理工具，配合 magpie 网关插件 [magpie-switchman](../magpie-switchman) 一起工作：**模型自己写摘要，把已经用不到的旧对话分层压缩**。折叠策略取自 [bili](https://github.com/ranxianglei/billion-context)（billion-context）的 acp-kernel。
+一个 ZCode 插件，给模型注册四个上下文管理工具，配合 magpie 网关插件 [magpie-switchman](https://github.com/mrzturn/magpie-switchman) 一起工作：**模型自己写摘要，把已经用不到的旧对话分层压缩**。折叠策略取自 [bili](https://github.com/ranxianglei/billion-context)（billion-context）的 acp-kernel。
 
 - `compress` — 把一段已经用完的对话换成你写的摘要
 - `decompress` — 取回被折叠的原文（只读，不改动对话）
@@ -52,7 +52,7 @@ ZCode ──▶ 本插件的 MCP 服务
 
 ## 安装
 
-需要先装好网关插件（[magpie-switchman](../magpie-switchman)），并让 ZCode 的模型请求经过 magpie。
+需要先装好网关插件（[magpie-switchman](https://github.com/mrzturn/magpie-switchman)），并让 ZCode 的模型请求经过 magpie。
 
 ```sh
 zcode plugins marketplace add /path/to/magpie-switchman-zcode-plugin
@@ -104,7 +104,7 @@ zcode plugins list | grep -A3 switchman@switchman     # 应看到 mcp: plugin:sw
 
 ## 配置
 
-插件本身没有配置项。触发的阈值、保护条数等都在网关插件那一侧配置（`magpie plugin options … ` 的 `acp` 字段，见 [magpie-switchman 的配置表](../magpie-switchman#配置)），网关把它们随会话元信息交给插件。
+插件本身没有配置项。触发的阈值、保护条数等都在网关插件那一侧配置（`magpie plugin options … ` 的 `acp` 字段，见 [magpie-switchman 的配置表](https://github.com/mrzturn/magpie-switchman#配置)），网关把它们随会话元信息交给插件。
 
 环境变量（一般不需要）：
 
@@ -157,4 +157,4 @@ npm test      # 9 个用例：会话绑定、内核未发布兜底、alwaysLoad 
 
 ## English
 
-Switchman for ZCode registers `compress` / `decompress` / `search_context` / `acp_status` so the model can summarize its own spent context in tiers (T1 raw → T2 distilled → T3 condensed), with the same trigger thresholds as billion-context: a T1 nudge fires once growth since the last anchor reaches 22,500 tokens and at least 50,000 tokens are compressible; pressure bands at 75% / 95% of the window. The gateway plugin [magpie-switchman](../magpie-switchman) owns per-session state, rewrites each request (refs, summaries, nudge) and publishes the kernel; this plugin binds each tool call to the same session through `_meta.session_id`, runs the same kernel and writes the new state back. Zero dependencies; needs `node` 18+ and a ZCode new session after install.
+Switchman for ZCode registers `compress` / `decompress` / `search_context` / `acp_status` so the model can summarize its own spent context in tiers (T1 raw → T2 distilled → T3 condensed), with the same trigger thresholds as billion-context: a T1 nudge fires once growth since the last anchor reaches 22,500 tokens and at least 50,000 tokens are compressible; pressure bands at 75% / 95% of the window. The gateway plugin [magpie-switchman](https://github.com/mrzturn/magpie-switchman) owns per-session state, rewrites each request (refs, summaries, nudge) and publishes the kernel; this plugin binds each tool call to the same session through `_meta.session_id`, runs the same kernel and writes the new state back. Zero dependencies; needs `node` 18+ and a ZCode new session after install.
