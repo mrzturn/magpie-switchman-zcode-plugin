@@ -138,7 +138,7 @@ switchman zcode/anthropic [acp] ctx 155K/500K (31%, usage) · growth 25.1K/22.5K
 ## 开发
 
 ```sh
-npm test      # 6 个用例：会话绑定、内核未发布时的行为、与网关的真实联调
+npm test      # 7 个用例：会话绑定、内核未发布时的行为、与网关的真实联调
 ```
 
 | 文件 | 职责 |
