@@ -60,6 +60,10 @@ zcode plugins install switchman@switchman
 zcode plugins enable switchman@switchman     # 装完默认未启用时执行
 ```
 
+> **ZCode 桌面端注意**：`zcode` npm CLI 的 `plugins enable` 写入 `~/.zcode/cli/setting.json`，而 ZCode 桌面端内置 CLI 读取 `~/.zcode/cli/config.json`。若桌面端新会话里看不到 Switchman 工具，请确认 `~/.zcode/cli/config.json` 的 `plugins.enabledPlugins` 中包含 `"switchman@switchman": true`。
+
+插件清单已配置 `"alwaysLoad": true` 与只读 MCP annotations（`readOnlyHint: true`），因此在 ZCode 桌面端工具会随会话预加载（不会被延迟到 ToolSearch 导致网关识别不到 `compress`），且 build 模式下调用 `compress` 等工具不需要人工逐次审批。
+
 插件能力只对**新会话**生效。装好后在新会话里确认工具已注册：
 
 ```sh
@@ -138,7 +142,7 @@ switchman zcode/anthropic [acp] ctx 155K/500K (31%, usage) · growth 25.1K/22.5K
 ## 开发
 
 ```sh
-npm test      # 7 个用例：会话绑定、内核未发布时的行为、与网关的真实联调
+npm test      # 9 个用例：会话绑定、内核未发布兜底、alwaysLoad 清单校验、与网关的真实联调
 ```
 
 | 文件 | 职责 |

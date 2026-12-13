@@ -94,6 +94,20 @@ test("兜底工具定义：四个工具、名称与参数形状和内核一致",
   for (let i = 0; i < FALLBACK_TOOLS.length; i++) {
     assert.deepEqual(Object.keys(FALLBACK_TOOLS[i].inputSchema.properties || {}), Object.keys(kernel.ACP_TOOLS[i].inputSchema.properties || {}), FALLBACK_TOOLS[i].name);
   }
+  // MCP 注解两边一致：四个工具都是只读、幂等、不访问外网。
+  // 宿主（ZCode 的 build 模式）据此把风险降到 low，模型照 nudge 调 compress 时不必等人工审批
+  const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+  for (let i = 0; i < FALLBACK_TOOLS.length; i++) {
+    assert.deepEqual(FALLBACK_TOOLS[i].annotations, readOnly, FALLBACK_TOOLS[i].name);
+    assert.deepEqual(kernel.ACP_TOOLS[i].annotations, readOnly, kernel.ACP_TOOLS[i].name);
+  }
+});
+
+test("插件清单：MCP 服务声明 alwaysLoad，四个工具才不会变成按需加载的延迟工具", () => {
+  // 实测：桌面端把没有 alwaysLoad 的 MCP 工具全部延迟化，请求的 tools 里没有 compress，
+  // 网关认不出压缩工具，摘要模式永远不启动
+  const manifest = JSON.parse(fs.readFileSync(path.join(HERE, ".zcode-plugin", "plugin.json"), "utf8"));
+  assert.equal(manifest.mcpServers[manifest.name].alwaysLoad, true);
 });
 
 test("拿不到会话 id、或这个会话网关还没见过：明确报错，不猜", { skip: !hasGateway }, async () => {
@@ -235,3 +249,45 @@ async function seed(data) {
 function readState(data) {
   return JSON.parse(fs.readFileSync(fileIn(data, "sessions", SESSION, "state.json"), "utf8"));
 }
+
+/** 在请求体后面再接若干轮工具往返（历史只追加，和真实会话一样），可以夹一条新的用户消息 */
+function moreRounds(b, count, size, lead) {
+  if (lead) b.messages.push({ role: "user", content: lead });
+  for (let i = 0; i < count; i++) {
+    const n = "x" + b.messages.length + "_" + i;
+    b.messages.push({ role: "assistant", content: [{ type: "tool_use", id: n, name: "Bash", input: { command: "echo " + n } }] });
+    b.messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: n, content: toolText(size, n) }] });
+  }
+  b.messages.push({ role: "assistant", content: "done again" });
+  return b;
+}
+
+test("端到端：压缩之后被盖住的大结果离开新鲜区、被换成占位符，会话不重置、块保留", { skip: !hasGateway }, () => {
+  // 实测缺陷：占位符改写了工具结果 → 内容 id 变了 → 网关以为是另一个会话，
+  // 块、ref、nudge 锚点全部清空，压缩等于白做，而且每次都近似全量未命中缓存
+  const data = fileIn(tmpDir(), "data");
+  setEnv("SWITCHMAN_DATA_DIR", data);
+  resetKernelCache();
+  const o = optsMod.resolveOptions({ archiveDir: fileIn(data, "archive"), sessionsDir: fileIn(data, "sessions"), kernelDir: fileIn(data, "kernel") });
+  const ctx = { agent: "zcode", protocol: "anthropic", model: "zhipu/glm-5.4", session: SESSION };
+  const send = (b) => gw.runSummaryRequest({ body: b, ctx, o, protocol: "anthropic", pluginDir: GATEWAY });
+  // 一个大结果（6000 估算 token）后面接十轮小往返：它离开了摘要的保护带，但还在 CCR 的新鲜区里
+  const b = moreRounds(body(1, 6000), 10, 600, "please continue");
+  const first = send(b);
+  assert.equal(first.info.folded, 0, "新鲜区里的大结果不被 CCR 折");
+  const handler = createHandler();
+  return call(handler, "compress", { content: "m00001–m00002 大结果排查\n- 结论" + "\n- 细节".repeat(12) }, { meta }).then((c) => {
+    assert.equal(c.ok, true, c.text);
+    assert.equal(readState(data).blocks.length, 1);
+    // 历史继续追加三十轮：大结果离开新鲜区，CCR 把它换成占位符
+    moreRounds(b, 30, 700, "go on");
+    const next = send(b);
+    assert.ok(next.info.folded >= 1, "大结果离开新鲜区后应被 CCR 折叠");
+    assert.equal(next.info.generation, "continue", "内容 id 按改写前的原文算，不该被当成新会话");
+    assert.equal(next.info.blocks, 1, "块保留");
+    assert.equal(readState(data).blocks.length, 1, "会话数据里的块保留");
+    const wire = JSON.stringify(next.body);
+    assert.equal(wire.includes("t0 000001"), false, "被盖住的原文不再发送");
+    assert.equal(next.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [{ type: "text", text: m.content }])).filter((p) => (p.text || "").includes("[Compressed conversation section]")).length, 1, "摘要仍在视图里");
+  });
+});
