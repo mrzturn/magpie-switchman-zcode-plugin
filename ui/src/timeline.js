@@ -418,7 +418,9 @@ const TIER_NAME = { 1: "一级", 2: "二级", 3: "三级" };
 // 内核给的理由是一行英文（见网关 switchman.acp.nudge.js 的 inject 调用），这里换成面板里的说法；认不出的原样显示
 export function nudgeText(reason) {
   const r = typeof reason === "string" ? reason : "";
-  let m = r.match(/^T1 effective (\d+) >= (\d+), growth (-?\d+)$/i);
+  let m = r.match(/^mandatory-overdue T(\d) \(attempt #(\d+), pending (\d+)\)$/i);
+  if (m) return "强制追打（第 " + m[2] + " 次）：上轮未执行" + (TIER_NAME[m[1]] || m[1] + "级") + "压缩，待压 " + fmtInt(+m[3]) + " tok";
+  m = r.match(/^T1 effective (\d+) >= (\d+), growth (-?\d+)$/i);
   if (m) return "可压缩原文 " + fmtInt(+m[1]) + " ≥ 阈值 " + fmtInt(+m[2]) + "，自上次提示以来增长 " + fmtInt(+m[3]);
   m = r.match(/^T1 effective (\d+) >= pressure benefit (\d+)$/i);
   if (m) return "上下文吃紧：可压缩原文 " + fmtInt(+m[1]) + " ≥ 压缩收益 " + fmtInt(+m[2]);

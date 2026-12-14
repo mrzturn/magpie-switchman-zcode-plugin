@@ -131,6 +131,7 @@ test("事件文案：中文、带压缩比，内核的英文理由被翻译", ()
 });
 
 test("内核 8 种提示理由的翻译", () => {
+  assert.equal(nudgeText("mandatory-overdue T1 (attempt #2, pending 62000)"), "强制追打（第 2 次）：上轮未执行一级压缩，待压 62,000 tok");
   assert.equal(nudgeText("T1 effective 50484 >= pressure benefit 20000"), "上下文吃紧：可压缩原文 50,484 ≥ 压缩收益 20,000");
   assert.equal(nudgeText("T2 distill: pending 43229 >= pressure benefit 20000"), "上下文吃紧：待蒸馏 43,229 ≥ 压缩收益 20,000");
   assert.equal(nudgeText("pressure-no-benefit: max pending 12000 < 20000"), "已到压力线，但可压缩的只有 12,000（不到 20,000），压了不划算");

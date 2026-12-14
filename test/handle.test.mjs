@@ -143,11 +143,18 @@ test("端到端：网关建立会话 → acp_status → compress 写回 → 下�
   const status = await call(handler, "acp_status");
   assert.equal(status.ok, true);
   assert.match(status.text, /ACP Status:/);
-  assert.match(status.text, /COMPRESSIBLE RANGES/);
+  assert.match(status.text, /FRONTIER/);
 
-  // compress：折前 40 个 ref（20 轮工具往返）
+  // 严格前沿追加：只折部分区间（留尾）会被拒绝且状态不变
   const before = readState(data).blocks.length;
-  const c = await call(handler, "compress", { content: "m00001–m00040 早期调研\n- 用户要做的东西\n- 试过什么\n- 结论" + "\n- 细节".repeat(12) });
+  const snapBefore = fs.readFileSync(fileIn(data, "sessions", SESSION, "state.json"), "utf8");
+  const partial = await call(handler, "compress", { content: "m00001–m00040 早期调研\n- 试图部分折叠" + "\n- 细节".repeat(12) });
+  assert.equal(partial.ok, false, "前沿追加模式应拒绝留尾的局部折叠");
+  assert.match(partial.text, /ENTIRE frontier range m00001–m00121/);
+  assert.equal(fs.readFileSync(fileIn(data, "sessions", SESSION, "state.json"), "utf8"), snapBefore, "局部拒绝不改状态");
+
+  // compress：覆盖全部前沿（m00001–m00121）
+  const c = await call(handler, "compress", { content: "m00001–m00121 早期调研\n- 用户要做的东西\n- 试过什么\n- 结论" + "\n- 细节".repeat(12) });
   assert.equal(c.ok, true, c.text);
   assert.match(c.text, /1 block\(s\)/);
   const st = readState(data);
@@ -165,7 +172,7 @@ test("端到端：网关建立会话 → acp_status → compress 写回 → 下�
 
   // 拒绝：摘要过短 → 状态不变
   const snapshot = fs.readFileSync(fileIn(data, "sessions", SESSION, "state.json"), "utf8");
-  const bad = await call(handler, "compress", { content: "m00041–m00060\nshort" });
+  const bad = await call(handler, "compress", { content: "m00001–m00121\nshort" });
   assert.equal(bad.ok, false);
   assert.match(bad.text, /Summary too short/);
   assert.equal(fs.readFileSync(fileIn(data, "sessions", SESSION, "state.json"), "utf8"), snapshot, "失败不改状态");
@@ -177,7 +184,7 @@ test("端到端：search_context 找块，decompress 取回原文，expand 把�
   resetKernelCache();
   const o = await seed(data);
   const handler = createHandler();
-  const c = await call(handler, "compress", { content: "m00001–m00040 token 认证流程\n- 刷新 token 的做法\n- 结论" + "\n- 细节".repeat(12) });
+  const c = await call(handler, "compress", { content: "m00001–m00121 token 认证流程\n- 刷新 token 的做法\n- 结论" + "\n- 细节".repeat(12) });
   assert.equal(c.ok, true, c.text);
 
   const s = await call(handler, "search_context", { query: "token 认证" });
@@ -199,16 +206,25 @@ test("端到端：search_context 找块，decompress 取回原文，expand 把�
   assert.ok(out.body.messages.length > 60, "消息都回来了");
 });
 
-test("端到端：用块 id 做边界的 compress 把两个 T1 块蒸馏成一个 T2 块", { skip: !hasGateway }, async () => {
+test("端到端：用块 id 做边界的 compress 把两个连续追加的 T1 块蒸馏成一个 T2 块", { skip: !hasGateway }, async () => {
   const data = fileIn(tmpDir(), "data");
   setEnv("SWITCHMAN_DATA_DIR", data);
   resetKernelCache();
-  const o = await seed(data);
+  const o = optsMod.resolveOptions({ archiveDir: fileIn(data, "archive"), sessionsDir: fileIn(data, "sessions"), kernelDir: fileIn(data, "kernel") });
+  const ctx = { agent: "zcode", protocol: "anthropic", model: "zhipu/glm-5.4", session: SESSION };
+  // 阶段 1：30 轮对话 → 折叠全部前沿成 b1
+  const b = body(30, 900);
+  assert.ok(gw.runSummaryRequest({ body: b, ctx, o, protocol: "anthropic", pluginDir: GATEWAY }));
   const handler = createHandler();
-  assert.equal((await call(handler, "compress", { content: "m00001–m00040 登录态排查\n- 复现与定位\n- 结论" + "\n- 细节".repeat(12) })).ok, true);
-  assert.equal((await call(handler, "compress", { content: "m00041–m00080 导出超时排查\n- 复现与定位\n- 结论" + "\n- 细节".repeat(12) })).ok, true);
+  const c1 = await call(handler, "compress", { content: "m00001–m00061 登录态排查\n- 复现与定位\n- 结论" + "\n- 细节".repeat(12) });
+  assert.equal(c1.ok, true, c1.text);
+  // 阶段 2：继续追加 30 轮 → 折叠新增全部前沿成 b2
+  moreRounds(b, 30, 900, "next phase");
+  assert.ok(gw.runSummaryRequest({ body: b, ctx, o, protocol: "anthropic", pluginDir: GATEWAY }));
+  const c2 = await call(handler, "compress", { content: "m00062–m00123 导出超时排查\n- 复现与定位\n- 结论" + "\n- 细节".repeat(12) });
+  assert.equal(c2.ok, true, c2.text);
   assert.deepEqual(
-    readState(data).blocks.map((b) => b.tier),
+    readState(data).blocks.map((x) => x.tier),
     [1, 1],
   );
 
@@ -221,12 +237,11 @@ test("端到端：用块 id 做边界的 compress 把两个 T1 块蒸馏成一�
   assert.equal(st.blocks[2].tier, 2, "块边界的调用产出上一层");
   assert.equal(st.blocks[2].blockId, "b3");
   assert.deepEqual(st.blocks[2].directBlockIds, ["b1", "b2"]);
-  assert.equal(st.blocks.filter((b) => b.active).length, 1, "两个 T1 块都已并入 T2");
+  assert.equal(st.blocks.filter((x) => x.active).length, 1, "两个 T1 块都已并入 T2");
 
   // 下一个请求（同一份历史）：视图里只剩 T2 的摘要，T1 摘要不再重复出现
-  const ctx = { agent: "zcode", protocol: "anthropic", model: "zhipu/glm-5.4", session: SESSION };
-  const out = gw.runSummaryRequest({ body: body(60, 900), ctx, o, protocol: "anthropic", pluginDir: GATEWAY });
-  const all = out.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [{ type: "text", text: m.content }])).map((b) => b.text || "");
+  const out = gw.runSummaryRequest({ body: b, ctx, o, protocol: "anthropic", pluginDir: GATEWAY });
+  const all = out.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [{ type: "text", text: m.content }])).map((p) => p.text || "");
   assert.equal(all.filter((t) => t.includes("[Compressed conversation section]")).length, 1);
   assert.ok(all.some((t) => t.includes("前两轮排查汇总")));
 
@@ -262,32 +277,38 @@ function moreRounds(b, count, size, lead) {
   return b;
 }
 
-test("端到端：压缩之后被盖住的大结果离开新鲜区、被换成占位符，会话不重置、块保留", { skip: !hasGateway }, () => {
-  // 实测缺陷：占位符改写了工具结果 → 内容 id 变了 → 网关以为是另一个会话，
-  // 块、ref、nudge 锚点全部清空，压缩等于白做，而且每次都近似全量未命中缓存
+test("端到端：摘要模式默认关闭原地 CCR 折叠以保护前缀缓存；显式开启 ccrInSummaries 时大结果出新鲜区也不重置会话", { skip: !hasGateway }, async () => {
+  // 1. 默认配置：摘要模式下不跑 CCR（避免原地改写旧工具结果打穿前缀缓存）
+  const dataDef = fileIn(tmpDir(), "data-def");
+  setEnv("SWITCHMAN_DATA_DIR", dataDef);
+  resetKernelCache();
+  const oDef = optsMod.resolveOptions({ archiveDir: fileIn(dataDef, "archive"), sessionsDir: fileIn(dataDef, "sessions"), kernelDir: fileIn(dataDef, "kernel") });
+  const ctx = { agent: "zcode", protocol: "anthropic", model: "zhipu/glm-5.4", session: SESSION };
+  const bDef = moreRounds(moreRounds(body(1, 6000), 10, 600, "please continue"), 30, 700, "go on");
+  const defOut = gw.runSummaryRequest({ body: bDef, ctx, o: oDef, protocol: "anthropic", pluginDir: GATEWAY });
+  assert.equal(defOut.info.folded, 0, "默认摘要模式不应原地 CCR 折叠旧结果");
+
+  // 2. 显式开启 ccrInSummaries：占位符改写工具结果时，内容 id 按改写前原文算，会话不重置、块保留
   const data = fileIn(tmpDir(), "data");
   setEnv("SWITCHMAN_DATA_DIR", data);
   resetKernelCache();
-  const o = optsMod.resolveOptions({ archiveDir: fileIn(data, "archive"), sessionsDir: fileIn(data, "sessions"), kernelDir: fileIn(data, "kernel") });
-  const ctx = { agent: "zcode", protocol: "anthropic", model: "zhipu/glm-5.4", session: SESSION };
+  const o = optsMod.resolveOptions({ archiveDir: fileIn(data, "archive"), sessionsDir: fileIn(data, "sessions"), kernelDir: fileIn(data, "kernel"), ccrInSummaries: true });
   const send = (b) => gw.runSummaryRequest({ body: b, ctx, o, protocol: "anthropic", pluginDir: GATEWAY });
-  // 一个大结果（6000 估算 token）后面接十轮小往返：它离开了摘要的保护带，但还在 CCR 的新鲜区里
   const b = moreRounds(body(1, 6000), 10, 600, "please continue");
   const first = send(b);
   assert.equal(first.info.folded, 0, "新鲜区里的大结果不被 CCR 折");
   const handler = createHandler();
-  return call(handler, "compress", { content: "m00001–m00002 大结果排查\n- 结论" + "\n- 细节".repeat(12) }, { meta }).then((c) => {
-    assert.equal(c.ok, true, c.text);
-    assert.equal(readState(data).blocks.length, 1);
-    // 历史继续追加三十轮：大结果离开新鲜区，CCR 把它换成占位符
-    moreRounds(b, 30, 700, "go on");
-    const next = send(b);
-    assert.ok(next.info.folded >= 1, "大结果离开新鲜区后应被 CCR 折叠");
-    assert.equal(next.info.generation, "continue", "内容 id 按改写前的原文算，不该被当成新会话");
-    assert.equal(next.info.blocks, 1, "块保留");
-    assert.equal(readState(data).blocks.length, 1, "会话数据里的块保留");
-    const wire = JSON.stringify(next.body);
-    assert.equal(wire.includes("t0 000001"), false, "被盖住的原文不再发送");
-    assert.equal(next.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [{ type: "text", text: m.content }])).filter((p) => (p.text || "").includes("[Compressed conversation section]")).length, 1, "摘要仍在视图里");
-  });
+  const c = await call(handler, "compress", { content: "m00001–m00025 大结果排查\n- 结论" + "\n- 细节".repeat(12) });
+  assert.equal(c.ok, true, c.text);
+  assert.equal(readState(data).blocks.length, 1);
+  // 历史继续追加三十轮：大结果离开新鲜区，CCR 把它换成占位符
+  moreRounds(b, 30, 700, "go on");
+  const next = send(b);
+  assert.ok(next.info.folded >= 1, "显式开启 ccrInSummaries 时，大结果离开新鲜区后应被 CCR 折叠");
+  assert.equal(next.info.generation, "continue", "内容 id 按改写前的原文算，不该被当成新会话");
+  assert.equal(next.info.blocks, 1, "块保留");
+  assert.equal(readState(data).blocks.length, 1, "会话数据里的块保留");
+  const wire = JSON.stringify(next.body);
+  assert.equal(wire.includes("t0 000001"), false, "被盖住的原文不再发送");
+  assert.equal(next.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [{ type: "text", text: m.content }])).filter((p) => (p.text || "").includes("[Compressed conversation section]")).length, 1, "摘要仍在视图里");
 });
