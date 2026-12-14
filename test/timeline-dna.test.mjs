@@ -1,8 +1,14 @@
 // 时间线纵轴 DNA 重建单测：覆盖增长、摘要块替换、CCR 折叠同块关联、重置前废弃代回退与快照集成
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { buildTimelineDna } from "../lib/timeline-dna.mjs";
 import { buildSnapshot } from "../lib/snapshot.mjs";
+
+// 网关项目是本仓库的兄弟目录；不在就跳过需要真实内核的用例
+const GATEWAY = path.resolve(new URL("..", import.meta.url).pathname, "..", "magpie-switchman");
+const acpIndex = fs.existsSync(path.join(GATEWAY, "switchman.acp.index.js")) ? await import(new URL("file://" + path.join(GATEWAY, "switchman.acp.index.js")).href) : null;
 
 const emptyEst = (patch = {}) =>
   Object.assign(
@@ -227,4 +233,63 @@ test("buildTimelineDna：空 turns 返回 null；buildSnapshot 正确挂载 time
   assert.ok(snap.timelineDna);
   assert.equal(snap.timelineDna.steps.length, snap.timeline.length);
   assert.ok(snap.timelineDna.catalog.some((e) => e.key === "msg:u1"));
+});
+
+test("buildTimelineDna：v2 的步按网关新规则还原——已完成的 compress 轮（思考 + 调用 + 结果）不在视图里；v1 的步与旧内核仍按旧规则", { skip: !acpIndex }, () => {
+  const COMPRESS = "mcp__plugin_switchman_switchman-zcode__compress";
+  const contentA = "m00001–m00001\n" + "A".repeat(200);
+  const contentB = "m00002–m00002\n" + "B".repeat(200);
+  // 块记住「哪次调用创建了我」：插件据此让内核认出已完成的 compress 轮
+  const keyA = acpIndex.callKeyOfContent(contentA);
+  const keyB = acpIndex.callKeyOfContent(contentB);
+  const messages = [
+    { id: "u1", role: "user", contentType: "text", text: "task", _tok: 100 },
+    { id: "d1", role: "assistant", contentType: "reasoning", text: "DRAFT_ONE", _tok: 900 },
+    { id: "cc1", role: "assistant", contentType: "tool-call", toolName: COMPRESS, toolCallId: "call_a", text: "{}", input: { content: contentA }, _meta: true, _tok: 200 },
+    { id: "cr1", role: "user", contentType: "tool-result", toolName: COMPRESS, toolCallId: "call_a", text: "[Compressed]", _tok: 40 },
+    { id: "u2", role: "user", contentType: "text", text: "go on", _tok: 50 },
+    { id: "d2", role: "assistant", contentType: "reasoning", text: "DRAFT_TWO", _tok: 700 },
+    { id: "cc2", role: "assistant", contentType: "tool-call", toolName: COMPRESS, toolCallId: "call_b", text: "{}", input: { content: contentB }, _meta: true, _tok: 200 },
+    { id: "cr2", role: "user", contentType: "tool-result", toolName: COMPRESS, toolCallId: "call_b", text: "[Compressed]", _tok: 40 },
+    { id: "a1", role: "assistant", contentType: "text", text: "done", _tok: 60 },
+  ];
+  const state = {
+    v: 1,
+    messageRefs: { byRaw: {}, byRef: {} },
+    blocks: [
+      { blockId: "b1", callKey: keyA, startRef: "m00001", endRef: "m00001", effectiveMessageIds: ["u1"], summary: "A 摘要", summaryTokens: 450, compressedTokens: 100, tier: 1, active: true },
+      { blockId: "b2", callKey: keyB, startRef: "m00002", endRef: "m00002", effectiveMessageIds: ["u2"], summary: "B 摘要", summaryTokens: 300, compressedTokens: 50, tier: 1, active: true },
+    ],
+  };
+  const ledger1 = [{ id: "b1", tier: 1, from: "m00001", to: "m00001", n: 1, was: 100, tok: 450, kids: [] }];
+  const ledger2 = ledger1.concat([{ id: "b2", tier: 1, from: "m00002", to: "m00002", n: 1, was: 50, tok: 300, kids: [] }]);
+  const turns = [
+    // v1 的历史步：当时按旧规则还原（整轮还在视图里）
+    { seq: 1, v: 1, gen: 0, msgs: 4, view: 4, blocks: [], folds: [], est: emptyEst({ user: 100, reasoning: 900, meta: 200, toolResult: 40 }), estTotal: 1240 },
+    // v2：b1 承接的 compress 轮退出视图，最新一次还没有块的调用连思考一起留着
+    { seq: 2, v: 2, gen: 0, msgs: 8, view: 5, blocks: ledger1, folds: [], est: emptyEst({ summary: 450, user: 50, reasoning: 700, meta: 200, toolResult: 40 }), estTotal: 1440 },
+    // v2：两轮都完成后，摘要块之间没有任何思考、调用、结果
+    { seq: 3, v: 2, gen: 0, msgs: 9, view: 3, blocks: ledger2, folds: [], est: emptyEst({ summary: 750, assistant: 60 }), estTotal: 810 },
+  ];
+  const kernel = Object.assign(mockKernel(), { droppedCompressTurns: acpIndex.droppedCompressTurns });
+  const dna = buildTimelineDna({ kernel, state, messages, turns });
+  for (let i = 0; i < turns.length; i++) assertCategoryMatch(dna, i, turns[i]);
+
+  assert.deepEqual(decodeStep(dna, 0).map((x) => x.key), ["msg:u1", "msg:d1", "msg:cc1", "msg:cr1"]);
+  assert.deepEqual(decodeStep(dna, 1).map((x) => x.key), ["blk:b1", "msg:u2", "msg:d2", "msg:cc2", "msg:cr2"]);
+  assert.deepEqual(decodeStep(dna, 2).map((x) => x.key), ["blk:b1", "blk:b2", "msg:a1"]);
+
+  // 旧规则下第 3 步的量法（旧调用换成 48 tok 短指针，思考照旧留着）——退回旧规则时要对得上这份账
+  const legacyEst = emptyEst({ summary: 750, assistant: 60, reasoning: 900, meta: 88, toolResult: 40 });
+  const legacyStep = (rec) => {
+    const out = buildTimelineDna({ kernel, state, messages, turns: turns.map((t) => (t.seq === 3 ? rec : t)) });
+    assertCategoryMatch(out, 2, rec);
+    return decodeStep(out, 2).map((x) => x.key);
+  };
+  const asV1 = legacyStep(Object.assign({}, turns[2], { v: 1, est: legacyEst, estTotal: 1838 }));
+  assert.equal(asV1.includes("msg:d1"), true, "v1 的步：思考还原在视图里");
+  assert.equal(asV1.includes("msg:cc1"), true, "v1 的步：旧 compress 调用换成短指针后仍在视图里");
+  // 内核太旧（没有 droppedCompressTurns）时即使记录是 v2，也只能按旧规则还原
+  const oldKernel = buildTimelineDna({ kernel: mockKernel(), state, messages, turns: turns.map((t) => (t.seq === 3 ? Object.assign({}, turns[2], { est: legacyEst, estTotal: 1838 }) : t)) });
+  assert.deepEqual(decodeStep(oldKernel, 2).map((x) => x.key), asV1);
 });
