@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 
 import { fmtInt, fmtSigned, fmtK, fmtPct, fmtRel, fmtDur, shortKey } from "../ui/src/format.js";
 import { CAT_ORDER, catTotals, sumValues, stripSegments, segmentAt, niceScale, limitScale, niceCeil, ticks, barLayout, dnaBarLayout, dnaSegmentAt, dnaBlockStats, deltas, stepLabelStride } from "../ui/src/scale.js";
-import { eventLabel, shortName, nudgeText, dnaBlockTitle } from "../ui/src/timeline.js";
+import { eventLabel, shortName, nudgeText, dnaBlockTitle, tipKind, TIP_IDLE_TEXT } from "../ui/src/timeline.js";
 
 // 面板里不碰 DOM 的纯逻辑：格式、比例尺、文案。改了口径这里先红。
 
@@ -231,4 +232,36 @@ test("DNA 块短标题生成", () => {
   assert.equal(dnaBlockTitle({ key: "blk:b1", cat: "summary", blockId: "b1", tier: 2, ref: "m00001", to: "m00050" }), "摘要块 b1（T2 · m00001–m00050）");
   assert.equal(dnaBlockTitle({ key: "msg:1", cat: "toolResult", ref: "m00012", tool: "Read" }), "m00012 · 工具结果 · Read");
   assert.equal(dnaBlockTitle({ key: "msg:1", cat: "toolResult", ref: "m00012", what: "tool result Bash" }, "folded"), "m00012 · 已折叠结果 · Bash");
+});
+
+test("时间线停靠卡：没有悬停显示占位；纵轴 DNA 模式命中块显示块卡，其余显示步概览", () => {
+  assert.equal(tipKind(-1, 10, true, true, -1), "idle");
+  assert.equal(tipKind(0, 0, true, true, -1), "idle", "还没有数据");
+  assert.equal(tipKind(10, 10, true, true, 3), "idle", "悬停的下标越界（数据刷新后）");
+  assert.equal(tipKind(3, 10, false, true, 4), "idle", "画布还没画出几何信息");
+  assert.equal(tipKind(3, 10, true, true, 4), "block");
+  assert.equal(tipKind(3, 10, true, true, -1), "step", "停在柱子的空白处");
+  assert.equal(tipKind(3, 10, true, false, 4), "step", "按类别堆叠时没有 DNA 块");
+  assert.match(TIP_IDLE_TEXT, /柱子/);
+});
+
+test("时间线停靠卡：停靠样式写在浮动提示样式之后，并以常规文档流覆盖掉绝对定位（不遮挡图表）", () => {
+  const css = fs.readFileSync(new URL("../ui/src/styles.css", import.meta.url), "utf8");
+  const base = css.indexOf(".chart-tip {");
+  const wide = css.indexOf(".chart-tip-wide {");
+  const dock = css.indexOf(".chart-tip-dock {");
+  assert.ok(base >= 0 && wide > base, "浮动提示的基础样式还在");
+  assert.ok(dock > wide, "停靠规则要排在 .chart-tip / .chart-tip-wide 之后才能覆盖");
+  const rule = css.slice(dock, css.indexOf("}", dock));
+  assert.match(rule, /position:\s*static/, "常规文档流，不浮在画布上");
+  assert.match(rule, /height:\s*clamp\(/, "高度固定，悬停切换时下方内容不抖动");
+  assert.match(rule, /overflow:\s*auto/, "放不下的内容在卡内滚动");
+  // 没有悬停时占位提示居中：渲染分支负责切修饰类，样式负责居中
+  const idleRule = css.indexOf(".chart-tip-dock.is-idle {");
+  assert.ok(idleRule > dock, "占位态的修饰规则要排在停靠规则之后");
+  assert.match(css.slice(idleRule, css.indexOf("}", idleRule)), /place-items:\s*center/);
+  const chartSrc = fs.readFileSync(new URL("../ui/src/timeline.js", import.meta.url), "utf8");
+  assert.match(chartSrc, /classList\.toggle\("is-idle", kind === "idle"\)/, "渲染停靠卡时要同步占位修饰类");
+  // 概览页色带的提示仍是跟随指针的浮动卡，基础样式不能被改掉
+  assert.match(css.slice(base, css.indexOf("}", base)), /position:\s*absolute/);
 });

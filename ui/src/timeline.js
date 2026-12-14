@@ -44,11 +44,17 @@ export class TimelineChart {
     this.baseCanvas = null; // 离屏底图层：避免 mousemove 时重画数万个 DNA 块
     this.hatch = null;
     this.canvas = h("canvas", { class: "timeline-canvas", role: "img", tabindex: "0", "aria-label": "上下文时间线" });
-    this.tip = h("div", { class: "chart-tip chart-tip-wide", hidden: true });
+    // 悬停卡停靠在画布正下方（常规文档流），不跟随鼠标，也就不会盖住柱子
+    this.tip = h("div", { class: "chart-tip chart-tip-wide chart-tip-dock" });
     root.classList.add("timeline");
     root.append(this.canvas, this.tip);
     this.canvas.addEventListener("pointermove", (e) => this.onMove(e));
-    this.canvas.addEventListener("pointerleave", () => this.setHover(-1, -1, -1));
+    // 指针在画布与停靠卡之间移动时保持当前悬停（卡内可滚动、可选中），离开两者才清掉
+    const leave = (e) => {
+      if (e.relatedTarget !== this.tip && e.relatedTarget !== this.canvas) this.setHover(-1, -1, -1);
+    };
+    this.canvas.addEventListener("pointerleave", leave);
+    this.tip.addEventListener("pointerleave", leave);
     this.canvas.addEventListener("click", () => this.togglePin());
     this.canvas.addEventListener("keydown", (e) => this.onKey(e));
     this.ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => this.draw()) : null;
@@ -191,44 +197,41 @@ export class TimelineChart {
         if (segIdx >= 0 && bar.segs[segIdx].idx >= 0) blockIdx = bar.segs[segIdx].idx;
       }
     }
-    this.setHover(a + i, blockIdx, segIdx, x, y);
+    this.setHover(a + i, blockIdx, segIdx);
   }
 
-  setHover(i, blockIdx, segIdx, x, y) {
+  setHover(i, blockIdx, segIdx) {
     const changed = i !== this.hover || blockIdx !== this.hoverBlockIdx || segIdx !== this.hoverSegIdx;
     this.hover = i;
     this.hoverBlockIdx = blockIdx;
     this.hoverSegIdx = segIdx;
-    if (changed) {
-      this.drawOverlay();
-      this.canvas.style.cursor = i >= 0 ? "pointer" : "";
-    }
-    if (i < 0 || !this.steps[i] || !this.geom) {
-      this.tip.hidden = true;
-      if (changed && this.onHover) this.onHover(-1);
+    if (!changed) return;
+    this.drawOverlay();
+    this.canvas.style.cursor = i >= 0 ? "pointer" : "";
+    this.renderTip();
+    if (this.onHover) this.onHover(i >= 0 && this.steps[i] ? i : -1);
+  }
+
+  /** 把当前悬停渲染进停靠卡（没有悬停时显示占位提示）；悬停、数据或几何变化后调用 */
+  renderTip() {
+    const g = this.geom;
+    const i = this.hover;
+    const kind = tipKind(i, this.steps.length, !!g, !!(g && g.isDna), this.hoverBlockIdx);
+    // 占位态靠这个修饰类把提示居中（见 styles.css 的 .chart-tip-dock.is-idle）
+    this.tip.classList.toggle("is-idle", kind === "idle");
+    if (kind === "idle") {
+      this.tip.replaceChildren(h("div", { class: "tip-idle", text: TIP_IDLE_TEXT }));
       return;
     }
-    if (changed) {
-      const step = this.steps[i];
-      if (this.geom.isDna && blockIdx >= 0 && this.dna) {
-        const bar = this.geom.L.bars[i - this.geom.a];
-        const seg = bar && segIdx >= 0 ? bar.segs[segIdx] : null;
-        const entry = this.dna.catalog[blockIdx];
-        const occs = this.geom.L.occByIdx.get(blockIdx) || [];
-        const stats = dnaBlockStats(occs, this.geom.view);
-        this.tip.replaceChildren(...dnaBlockTip(step, entry, seg, stats).filter(Boolean));
-      } else {
-        this.tip.replaceChildren(...stepTip(step).filter(Boolean));
-      }
-      this.tip.hidden = false;
-      if (this.onHover) this.onHover(i);
-    }
-    if (x != null && y != null) {
-      const { W, H } = this.geom;
-      const tw = this.tip.offsetWidth;
-      const th = this.tip.offsetHeight;
-      this.tip.style.left = clamp(x + 16 - (x + 16 + tw > W - 4 ? tw + 24 : 0), 4, Math.max(4, W - tw - 4)) + "px";
-      this.tip.style.top = clamp(y + 14, 4, Math.max(4, H - th - 4)) + "px";
+    const step = this.steps[i];
+    if (kind === "block") {
+      const bar = g.L.bars[i - g.a];
+      const seg = bar && this.hoverSegIdx >= 0 ? bar.segs[this.hoverSegIdx] : null;
+      const entry = this.dna ? this.dna.catalog[this.hoverBlockIdx] : null;
+      const occs = g.L.occByIdx.get(this.hoverBlockIdx) || [];
+      this.tip.replaceChildren(...dnaBlockTip(step, entry, seg, dnaBlockStats(occs, g.view)).filter(Boolean));
+    } else {
+      this.tip.replaceChildren(...stepTip(step).filter(Boolean));
     }
   }
 
@@ -252,7 +255,7 @@ export class TimelineChart {
       if (nextSeg < 0 || targetStep !== this.hover) nextSeg = e.key === "ArrowUp" ? 0 : bar.segs.length - 1;
       else nextSeg = clamp(nextSeg + (e.key === "ArrowUp" ? 1 : -1), 0, bar.segs.length - 1);
       const seg = bar.segs[nextSeg];
-      this.setHover(targetStep, seg.idx, nextSeg, bar.cx, (seg.y0 + seg.y1) / 2);
+      this.setHover(targetStep, seg.idx, nextSeg);
       return;
     }
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -264,10 +267,7 @@ export class TimelineChart {
     this.geom = null;
     this.draw();
     const g = this.geom;
-    if (g) {
-      const bar = g.L.bars[next - g.a];
-      this.setHover(next, -1, -1, bar ? bar.cx : g.plot.x0, bar ? bar.top : g.plot.y0);
-    }
+    if (g) this.setHover(next, -1, -1);
   }
 
   /** 重绘离屏底图层 + 叠加交互层（数据、范围、刻度、堆叠模式、主题或尺寸变化时调用） */
@@ -292,7 +292,7 @@ export class TimelineChart {
     const col = palette();
     const plot = { x0: PAD.l, x1: W - PAD.r, y0: PAD.t, y1: H - PAD.b };
     this.geom = null;
-    this.tip.hidden = true;
+    this.renderTip();
 
     const g = this.baseCanvas.getContext("2d");
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -492,6 +492,7 @@ export class TimelineChart {
     );
 
     this.drawOverlay();
+    this.renderTip();
   }
 
   blitBase(W, H, dpr) {
@@ -675,6 +676,16 @@ export function dnaBlockTitle(entry, cat) {
   const op = entry.opaque ? " · " + entry.opaque : "";
   const prefix = entry.ref ? entry.ref + " · " : "";
   return prefix + base + tool + op;
+}
+
+/** 停靠卡没有悬停时的占位提示 */
+export const TIP_IDLE_TEXT = "把鼠标移到柱子上，这里显示该步的明细；停在 DNA 块上显示该块的跨步轨迹。";
+
+/** 停靠卡该显示什么：idle（没有悬停）/ block（纵轴 DNA 模式下命中具体块）/ step（柱子概览） */
+export function tipKind(hover, stepCount, hasGeom, isDna, blockIdx) {
+  if (!(hover >= 0) || hover >= stepCount || !hasGeom) return "idle";
+  if (isDna && blockIdx >= 0) return "block";
+  return "step";
 }
 
 /** 悬停具体 DNA 块时的组合提示卡：上方高亮当前块与跨柱稳定性，下方附该步概览 */

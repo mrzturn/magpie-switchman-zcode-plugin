@@ -51,7 +51,7 @@ export function createTimelineView(actions) {
       ),
       h("p", {
         class: "hint",
-        text: "每根柱子默认自底向上按模型阅读顺序排列（纵轴 DNA）；鼠标移到任意 DNA 块上，会在所有柱子里同步高亮同一块的位置与跨步轨迹。点击可锁定该步与该块（↑/↓ 在柱内切换块，Esc 取消）。",
+        text: "每根柱子默认自底向上按模型阅读顺序排列（纵轴 DNA）；鼠标移到任意 DNA 块上，会在所有柱子里同步高亮同一块的位置与跨步轨迹，明细显示在图表下方的读数区。点击可锁定该步与该块（↑/↓ 在柱内切换块，Esc 取消）。",
       }),
       chartHost,
       stepDetail,

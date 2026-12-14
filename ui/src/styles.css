@@ -528,6 +528,27 @@ svg {
 .chart-tip-wide {
   max-width: 340px;
 }
+/* 时间线的悬停卡：停靠在画布正下方的常规文档流里，不跟随鼠标，也就不会盖住柱子。
+   高度固定，悬停切换时下方内容不抖动；放不下的内容在卡内滚动（所以卡本身要能接收指针事件） */
+.chart-tip-dock {
+  position: static;
+  z-index: auto;
+  width: 100%;
+  max-width: none;
+  height: clamp(150px, 26vh, 240px);
+  margin-top: 8px;
+  overflow: auto;
+  pointer-events: auto;
+}
+/* 没有悬停时只有一行占位提示，居中摆放免得整卡留白 */
+.chart-tip-dock.is-idle {
+  display: grid;
+  place-items: center;
+  text-align: center;
+}
+.tip-idle {
+  color: var(--fg-2);
+}
 .tip-head {
   margin-bottom: 2px;
   font-weight: 600;
