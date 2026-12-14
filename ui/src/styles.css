@@ -572,6 +572,61 @@ svg {
   border-top: 1px solid var(--border);
   color: var(--fg-2);
 }
+.tip-dna {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tip-dna-head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-weight: 600;
+}
+.tip-dna-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tip-dna-span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: center;
+  margin-top: 2px;
+  color: var(--fg-2);
+}
+.tip-dna-shift {
+  color: var(--cat-folded-line);
+  font-size: var(--fs-12);
+}
+.tip-step-sub {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  color: var(--fg-2);
+  font-family: var(--z-mono);
+  font-variant-numeric: tabular-nums;
+}
+.dna-badge {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--fg-2);
+  font-family: var(--z-mono);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.dna-badge.is-ok {
+  background: color-mix(in srgb, var(--cat-toolResult) 16%, transparent);
+  color: var(--cat-toolResult);
+}
+.dna-badge.is-warn {
+  background: color-mix(in srgb, var(--cat-nudge) 16%, transparent);
+  color: var(--cat-nudge);
+}
 
 /* ---------- 内核状态 ---------- */
 .kv-list {
@@ -1097,6 +1152,44 @@ button.msg-row:hover {
   gap: 2px;
   margin: 0;
   padding-left: 18px;
+  color: var(--fg-2);
+  font-size: var(--fs-12);
+}
+.step-dna {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+.step-dna-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  align-items: center;
+}
+.step-dna-title {
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+.step-dna-actions {
+  display: inline-flex;
+  gap: 12px;
+  margin-left: auto;
+}
+.step-dna-meta {
+  color: var(--fg-2);
+  font-family: var(--z-mono);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+.step-dna-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
   color: var(--fg-2);
   font-size: var(--fs-12);
 }

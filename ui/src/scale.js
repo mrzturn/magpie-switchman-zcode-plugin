@@ -197,3 +197,142 @@ export function deltas(steps) {
   }
   return out;
 }
+
+/**
+ * 时间线纵轴 DNA 布局：按模型阅读顺序自底向上逐块堆叠，并建立 catalogIdx → 全图出现位置的倒排索引。
+ * dnaSteps[i] 为扁平数组 [code0, tok0, ...]：code >= 0 取 catalog[code] 默认类别；code < 0 取 catalog[-code - 1] 且类别覆写为 "folded"。
+ */
+export function dnaBarLayout(steps, dnaSteps, catalog, x0, x1, y0, y1, yMax) {
+  const n = steps.length;
+  const plotW = Math.max(0, x1 - x0);
+  const slot = n > 0 ? plotW / n : plotW;
+  const barW = slot < 4 ? slot : Math.max(2, Math.min(slot * 0.66, 28));
+  const span = Math.max(1, y1 - y0);
+  const occByIdx = new Map();
+  const catList = Array.isArray(catalog) ? catalog : [];
+
+  const bars = steps.map((s, i) => {
+    const cx = x0 + slot * (i + 0.5);
+    const raw = Array.isArray(dnaSteps && dnaSteps[i]) ? dnaSteps[i] : null;
+    const segs = [];
+    let cumTok = 0;
+    let top = y1;
+
+    if (raw && raw.length >= 2) {
+      for (let j = 0; j + 1 < raw.length; j += 2) {
+        const code = raw[j];
+        const v = Number(raw[j + 1]) || 0;
+        if (v <= 0) continue;
+        const folded = code < 0;
+        const idx = folded ? -code - 1 : code;
+        const entry = catList[idx];
+        const cat = folded ? "folded" : (entry && entry.cat) || "other";
+        const startTok = cumTok;
+        const endTok = cumTok + v;
+        cumTok = endTok;
+        const yBot = y1 - Math.min(span, (startTok / yMax) * span);
+        const yTop = y1 - Math.min(span, (endTok / yMax) * span);
+        top = yTop;
+        const seg = { idx, cat, folded, v, startTok, endTok, y0: yTop, y1: yBot };
+        const segIdx = segs.length;
+        segs.push(seg);
+        let list = occByIdx.get(idx);
+        if (!list) {
+          list = [];
+          occByIdx.set(idx, list);
+        }
+        list.push({ barIdx: i, segIdx, idx, cat, folded, v, startTok, endTok, y0: yTop, y1: yBot });
+      }
+    } else {
+      // 无 DNA 明细时退化为按类别堆叠（idx = -1，不触发跨柱同块高亮）
+      for (const cat of CAT_ORDER) {
+        const v = Number(s.est && s.est[cat]) || 0;
+        if (v <= 0) continue;
+        const startTok = cumTok;
+        const endTok = cumTok + v;
+        cumTok = endTok;
+        const yBot = y1 - Math.min(span, (startTok / yMax) * span);
+        const yTop = y1 - Math.min(span, (endTok / yMax) * span);
+        top = yTop;
+        segs.push({ idx: -1, cat, folded: cat === "folded", v, startTok, endTok, y0: yTop, y1: yBot });
+      }
+    }
+
+    const input = s.usage && Number(s.usage.input);
+    return {
+      i,
+      x: cx - barW / 2,
+      w: barW,
+      cx,
+      top,
+      totalTok: cumTok,
+      segs,
+      actualY: input > 0 ? y1 - Math.min(span, (input / yMax) * span) : null,
+    };
+  });
+
+  return {
+    bars,
+    occByIdx,
+    slot,
+    barW,
+    xOf: (i) => x0 + slot * (i + 0.5),
+    iOf: (x) => (n === 0 ? -1 : Math.min(n - 1, Math.max(0, Math.floor((x - x0) / slot)))),
+  };
+}
+
+/** 在柱内纵坐标 y 处定位 DNA 段（segs 自底向上排列，y1 递减，二分 O(log K)） */
+export function dnaSegmentAt(segs, y) {
+  if (!Array.isArray(segs) || segs.length === 0) return -1;
+  const last = segs.length - 1;
+  if (y > segs[0].y1 || y < segs[last].y0) return -1;
+  let lo = 0;
+  let hi = last;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = segs[mid];
+    if (y > s.y1) hi = mid - 1;
+    else if (y < s.y0) lo = mid + 1;
+    else return mid;
+  }
+  return -1;
+}
+
+/** 统计同一个 DNA 块在当前时间线窗口内跨柱分布与前缀偏移稳定性 */
+export function dnaBlockStats(occs, steps) {
+  if (!Array.isArray(occs) || occs.length === 0) return null;
+  let minOffset = Infinity;
+  let maxOffset = -Infinity;
+  let minTok = Infinity;
+  let maxTok = -Infinity;
+  let foldedSteps = 0;
+  let rawSteps = 0;
+  for (let i = 0; i < occs.length; i++) {
+    const o = occs[i];
+    if (o.startTok < minOffset) minOffset = o.startTok;
+    if (o.startTok > maxOffset) maxOffset = o.startTok;
+    if (o.v < minTok) minTok = o.v;
+    if (o.v > maxTok) maxTok = o.v;
+    if (o.folded) foldedSteps++;
+    else rawSteps++;
+  }
+  const first = occs[0];
+  const last = occs[occs.length - 1];
+  const firstStep = steps && steps[first.barIdx];
+  const lastStep = steps && steps[last.barIdx];
+  return {
+    count: occs.length,
+    firstSeq: firstStep ? firstStep.seq : first.barIdx + 1,
+    lastSeq: lastStep ? lastStep.seq : last.barIdx + 1,
+    contiguous: occs.length === last.barIdx - first.barIdx + 1,
+    minOffset,
+    maxOffset,
+    offsetDrift: maxOffset - minOffset,
+    minTok,
+    maxTok,
+    foldedSteps,
+    rawSteps,
+    hasFoldTransition: foldedSteps > 0 && rawSteps > 0,
+  };
+}
+

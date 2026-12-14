@@ -37,7 +37,9 @@ const store = createStore({
   itemOpen: null,
   timelineRange: "all",
   timelineScale: "auto",
+  timelineStack: "dna",
   pinnedSeq: null,
+  pinnedBlockKey: null,
   eventFilter: "all",
   detail: null,
   detailStack: [],
@@ -59,7 +61,7 @@ const actions = {
   selectSession(key) {
     stampSeen = null;
     data && data.invalidate();
-    store.set({ key, snap: null, detail: null, detailStack: [], itemOpen: null, pinnedSeq: null, itemQuery: "", phase: "loading", menuOpen: false });
+    store.set({ key, snap: null, detail: null, detailStack: [], itemOpen: null, pinnedSeq: null, pinnedBlockKey: null, itemQuery: "", phase: "loading", menuOpen: false });
     refresh(true);
   },
   openItem(item) {
@@ -91,8 +93,14 @@ const actions = {
     const where = s.detail && s.detail.where;
     store.set({ detail: null, detailStack: [], itemOpen: where === "items" ? null : s.itemOpen });
   },
-  pinStep(seq) {
-    store.set({ pinnedSeq: seq });
+  pinStep(seq, blockKey = null) {
+    const s = store.get();
+    const patch = { pinnedSeq: seq, pinnedBlockKey: seq == null ? null : blockKey };
+    if (seq == null && s.detail && s.detail.where === "timeline") {
+      patch.detail = null;
+      patch.detailStack = [];
+    }
+    store.set(patch);
   },
   toggleMenu(force) {
     store.set({ menuOpen: typeof force === "boolean" ? force : !store.get().menuOpen });
@@ -157,8 +165,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   const s = store.get();
   if (s.menuOpen) actions.toggleMenu(false);
-  else if (s.pinnedSeq != null) actions.pinStep(null);
   else if (s.detail) actions.closeDetail();
+  else if (s.pinnedSeq != null || s.pinnedBlockKey != null) actions.pinStep(null);
 });
 
 document.addEventListener("click", (e) => {

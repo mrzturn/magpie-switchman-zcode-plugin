@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { fmtInt, fmtSigned, fmtK, fmtPct, fmtRel, fmtDur, shortKey } from "../ui/src/format.js";
-import { CAT_ORDER, catTotals, sumValues, stripSegments, segmentAt, niceScale, limitScale, niceCeil, ticks, barLayout, deltas, stepLabelStride } from "../ui/src/scale.js";
-import { eventLabel, shortName, nudgeText } from "../ui/src/timeline.js";
+import { CAT_ORDER, catTotals, sumValues, stripSegments, segmentAt, niceScale, limitScale, niceCeil, ticks, barLayout, dnaBarLayout, dnaSegmentAt, dnaBlockStats, deltas, stepLabelStride } from "../ui/src/scale.js";
+import { eventLabel, shortName, nudgeText, dnaBlockTitle } from "../ui/src/timeline.js";
 
 // 面板里不碰 DOM 的纯逻辑：格式、比例尺、文案。改了口径这里先红。
 
@@ -142,4 +142,93 @@ test("内核 8 种提示理由的翻译", () => {
   assert.equal(nudgeText("something new"), "something new");
   assert.equal(nudgeText(""), "达到了压缩条件");
   assert.equal(nudgeText(undefined), "达到了压缩条件");
+});
+
+test("纵轴 DNA 布局、二分命中与跨柱同块统计（对齐 / 位移 / 折叠变化 / 中断）", () => {
+  const catalog = [
+    { key: "sys", cat: "system" },
+    { key: "msg:u1", cat: "user", ref: "m00001" },
+    { key: "msg:r1", cat: "toolResult", ref: "m00002", tool: "Read" },
+    { key: "blk:b1", cat: "summary", blockId: "b1", tier: 1, ref: "m00001", to: "m00002" },
+    { key: "msg:u2", cat: "user", ref: "m00003" },
+  ];
+  const steps = [
+    { seq: 1, estTotal: 200, est: { system: 50, user: 50, toolResult: 100 }, usage: { input: 200 } },
+    { seq: 2, estTotal: 150, est: { system: 50, user: 50, folded: 20, user2: 0 }, usage: { input: 150 } },
+    { seq: 3, estTotal: 130, est: { system: 50, summary: 50, user: 30 } },
+    { seq: 4, estTotal: 230, est: { system: 50, user: 80, toolResult: 100 } }, // 展开 b1 后 r1 重现
+  ];
+  // Step 1: sys(50), u1(50), r1(100)
+  // Step 2: sys(50), u1(50), r1 folded(-3 => idx=2, 20), u2(30)
+  // Step 3: sys(50), b1(50), u2(30)
+  // Step 4: sys(50), u1(50), r1(100), u2(30)
+  const dnaSteps = [
+    [0, 50, 1, 50, 2, 100],
+    [0, 50, 1, 50, -3, 20, 4, 30],
+    [0, 50, 3, 50, 4, 30],
+    [0, 50, 1, 50, 2, 100, 4, 30],
+  ];
+
+  // y0=0, y1=200, yMax=200 => 每 1 tok = 1px，自底向上堆叠
+  const L = dnaBarLayout(steps, dnaSteps, catalog, 0, 200, 0, 200, 200);
+  assert.equal(L.bars.length, 4);
+
+  // Step 1 纵轴顺序：sys(200..150) → u1(150..100) → r1(100..0)
+  const b0 = L.bars[0];
+  assert.deepEqual(b0.segs.map((s) => [s.idx, s.cat, s.y1, s.y0]), [
+    [0, "system", 200, 150],
+    [1, "user", 150, 100],
+    [2, "toolResult", 100, 0],
+  ]);
+
+  // 二分命中：底部 sys、中部 u1、顶部 r1；柱外（超过顶/低于底）返回 -1，不在空白区误命中
+  assert.equal(dnaSegmentAt(b0.segs, 180), 0);
+  assert.equal(dnaSegmentAt(b0.segs, 125), 1);
+  assert.equal(dnaSegmentAt(b0.segs, 30), 2);
+  assert.equal(dnaSegmentAt(b0.segs, 210), -1);
+  assert.equal(dnaSegmentAt(b0.segs, -5), -1);
+  assert.equal(dnaSegmentAt([], 100), -1);
+
+  // Step 2 的负数编码 -3 解码为 idx=2 且 cat="folded"，并归入同一个 occByIdx.get(2)
+  const r1Occs = L.occByIdx.get(2);
+  assert.equal(r1Occs.length, 3);
+  assert.deepEqual(r1Occs.map((o) => [o.barIdx, o.cat, o.folded, o.v]), [
+    [0, "toolResult", false, 100],
+    [1, "folded", true, 20],
+    [3, "toolResult", false, 100],
+  ]);
+
+  // 跨步统计：sys 前缀 0 位移且连续
+  const sysStats = dnaBlockStats(L.occByIdx.get(0), steps);
+  assert.equal(sysStats.count, 4);
+  assert.equal(sysStats.firstSeq, 1);
+  assert.equal(sysStats.lastSeq, 4);
+  assert.equal(sysStats.contiguous, true);
+  assert.equal(sysStats.offsetDrift, 0);
+  assert.equal(sysStats.hasFoldTransition, false);
+
+  // r1 跨步统计：含折叠切换 + 因 b1 压缩后展开而不连续
+  const r1Stats = dnaBlockStats(r1Occs, steps);
+  assert.equal(r1Stats.count, 3);
+  assert.equal(r1Stats.contiguous, false);
+  assert.equal(r1Stats.hasFoldTransition, true);
+  assert.equal(r1Stats.rawSteps, 2);
+  assert.equal(r1Stats.foldedSteps, 1);
+
+  // u2 在 step2(startTok=120)、step3(startTok=100)、step4(startTok=200) 发生明显位移 Δ=100
+  const u2Stats = dnaBlockStats(L.occByIdx.get(4), steps);
+  assert.equal(u2Stats.count, 3);
+  assert.equal(u2Stats.contiguous, true);
+  assert.equal(u2Stats.minOffset, 100);
+  assert.equal(u2Stats.maxOffset, 200);
+  assert.equal(u2Stats.offsetDrift, 100);
+});
+
+test("DNA 块短标题生成", () => {
+  assert.equal(dnaBlockTitle({ key: "sys", cat: "system" }), "系统提示（固定前缀）");
+  assert.equal(dnaBlockTitle({ key: "tools", cat: "tools" }), "工具声明（固定前缀）");
+  assert.equal(dnaBlockTitle({ key: "nudge", cat: "nudge" }), "压缩提示（Nudge）");
+  assert.equal(dnaBlockTitle({ key: "blk:b1", cat: "summary", blockId: "b1", tier: 2, ref: "m00001", to: "m00050" }), "摘要块 b1（T2 · m00001–m00050）");
+  assert.equal(dnaBlockTitle({ key: "msg:1", cat: "toolResult", ref: "m00012", tool: "Read" }), "m00012 · 工具结果 · Read");
+  assert.equal(dnaBlockTitle({ key: "msg:1", cat: "toolResult", ref: "m00012", what: "tool result Bash" }, "folded"), "m00012 · 已折叠结果 · Bash");
 });

@@ -1,43 +1,85 @@
-// 时间线：每个完成的模型请求一根堆叠柱，标出折叠、生成摘要块、蒸馏、内核提示等事件
+// 时间线：每个完成的模型请求一根堆叠柱（默认按模型阅读顺序展示纵轴 DNA，可切按类别堆叠），
+// 悬停在任意 DNA 块上时在所有柱子上同步突出显示同一块的位置与跨步轨迹。
 import { h } from "./dom.js";
 import { cssVar } from "./theme.js";
-import { CAT_ORDER, CAT_LABEL, catTotals, sumValues, niceScale, limitScale, barLayout, stepLabelStride, deltas } from "./scale.js";
+import {
+  CAT_ORDER,
+  CAT_LABEL,
+  catTotals,
+  sumValues,
+  niceScale,
+  limitScale,
+  barLayout,
+  dnaBarLayout,
+  dnaSegmentAt,
+  dnaBlockStats,
+  stepLabelStride,
+  deltas,
+} from "./scale.js";
 import { fmtInt, fmtK, fmtTime, fmtDur, fmtSigned, clamp } from "./format.js";
 
 const PAD = { l: 48, r: 14, t: 24, b: 50 };
 const DELTA_H = 18; // 柱子下方的「较上一步增减」条带
 const NUDGE_Y = 6;
 const MARK_Y = 15;
+const MIN_HIGHLIGHT_H = 3; // 极窄块高亮时的最小可见像素高度，确保跨柱清晰可见
 
 export class TimelineChart {
   constructor(root, opts = {}) {
     this.onHover = opts.onHover || null;
     this.onPin = opts.onPin || null;
     this.steps = [];
+    this.dna = null;
+    this.keyToIdx = new Map();
     this.limits = null;
     this.range = "all"; // "all" | 50 | 20
     this.scaleMode = "auto"; // "auto" | "limit"
+    this.stackMode = "dna"; // "dna" | "category"
     this.hover = -1;
+    this.hoverBlockIdx = -1;
+    this.hoverSegIdx = -1;
     this.pinned = -1;
+    this.lockedBlockIdx = -1;
     this.geom = null;
+    this.baseCanvas = null; // 离屏底图层：避免 mousemove 时重画数万个 DNA 块
+    this.hatch = null;
     this.canvas = h("canvas", { class: "timeline-canvas", role: "img", tabindex: "0", "aria-label": "上下文时间线" });
     this.tip = h("div", { class: "chart-tip chart-tip-wide", hidden: true });
     root.classList.add("timeline");
     root.append(this.canvas, this.tip);
     this.canvas.addEventListener("pointermove", (e) => this.onMove(e));
-    this.canvas.addEventListener("pointerleave", () => this.setHover(-1));
+    this.canvas.addEventListener("pointerleave", () => this.setHover(-1, -1, -1));
     this.canvas.addEventListener("click", () => this.togglePin());
     this.canvas.addEventListener("keydown", (e) => this.onKey(e));
     this.ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => this.draw()) : null;
     if (this.ro) this.ro.observe(root);
   }
 
-  setData({ steps, limits }) {
+  setData({ steps, dna, limits }) {
     this.steps = steps || [];
+    this.dna = dna && Array.isArray(dna.catalog) && Array.isArray(dna.steps) ? dna : null;
+    this.keyToIdx = new Map();
+    if (this.dna) {
+      for (let i = 0; i < this.dna.catalog.length; i++) {
+        const e = this.dna.catalog[i];
+        if (e && e.key != null) this.keyToIdx.set(e.key, i);
+      }
+    }
     this.limits = limits || null;
-    if (this.hover >= this.steps.length) this.hover = -1;
+    if (this.hover >= this.steps.length) {
+      this.hover = -1;
+      this.hoverBlockIdx = -1;
+      this.hoverSegIdx = -1;
+    }
     if (this.pinned >= this.steps.length) this.pinned = -1;
+    if (!this.dna || this.lockedBlockIdx >= this.dna.catalog.length) this.lockedBlockIdx = -1;
     this.draw();
+  }
+
+  /** 由稳定块键（如 "blk:b1" / "msg:..." / "sys"）反查当前 catalog 下标 */
+  blockIndexOf(key) {
+    if (key == null || !this.keyToIdx.has(key)) return -1;
+    return this.keyToIdx.get(key);
   }
 
   setRange(mode) {
@@ -50,18 +92,69 @@ export class TimelineChart {
     this.draw();
   }
 
-  setPinned(i) {
-    this.pinned = i;
+  setStackMode(mode) {
+    this.stackMode = mode === "category" ? "category" : "dna";
+    if (this.stackMode !== "dna") {
+      this.hoverBlockIdx = -1;
+      this.hoverSegIdx = -1;
+      this.lockedBlockIdx = -1;
+    }
     this.draw();
-    if (this.onPin) this.onPin(i >= 0 && this.steps[i] ? this.steps[i] : null);
+  }
+
+  invalidateTheme() {
+    paletteCache = null;
+    this.hatch = null;
+    this.draw();
+  }
+
+  setPinned(i, lockedBlockIdx) {
+    this.pinned = i;
+    if (lockedBlockIdx !== undefined) this.lockedBlockIdx = lockedBlockIdx;
+    else if (i < 0) this.lockedBlockIdx = -1;
+    this.drawOverlay();
+  }
+
+  setLockedBlock(idx) {
+    this.lockedBlockIdx = typeof idx === "number" ? idx : -1;
+    this.drawOverlay();
   }
 
   togglePin() {
     if (this.hover < 0) {
-      this.setPinned(-1);
+      this.pinned = -1;
+      this.lockedBlockIdx = -1;
+      this.drawOverlay();
+      if (this.onPin) this.onPin(null, null);
       return;
     }
-    this.setPinned(this.hover === this.pinned ? -1 : this.hover);
+    const wantBlock = this.geom && this.geom.isDna ? this.hoverBlockIdx : -1;
+    // 点到同一柱的同一块才取消固定；点到同柱的另一块则切换高亮块
+    if (this.hover === this.pinned && wantBlock === this.lockedBlockIdx) {
+      this.pinned = -1;
+      this.lockedBlockIdx = -1;
+      this.drawOverlay();
+      if (this.onPin) this.onPin(null, null);
+      return;
+    }
+    this.pinned = this.hover;
+    this.lockedBlockIdx = wantBlock;
+    this.drawOverlay();
+    if (this.onPin) this.onPin(this.steps[this.pinned] || null, this.blockInfoFor(this.pinned, wantBlock));
+  }
+
+  /** 为 stepDetail 构造选中 DNA 块的元信息与跨步统计 */
+  blockInfoFor(stepIdx, blockIdx) {
+    if (!this.geom || !this.geom.isDna || !this.dna || blockIdx < 0) return null;
+    const entry = this.dna.catalog[blockIdx];
+    if (!entry) return null;
+    const { L, a, view } = this.geom;
+    const localIdx = stepIdx - a;
+    const bar = localIdx >= 0 && localIdx < L.bars.length ? L.bars[localIdx] : null;
+    const occs = L.occByIdx.get(blockIdx) || [];
+    const seg = bar ? bar.segs.find((s) => s.idx === blockIdx) || null : null;
+    const stats = dnaBlockStats(occs, view);
+    return { idx: blockIdx, entry, seg, stats };
   }
 
   /** 当前显示的 steps 下标区间（含两端） */
@@ -73,42 +166,93 @@ export class TimelineChart {
 
   onMove(e) {
     if (!this.geom) return;
-    const { L, a, plot } = this.geom;
+    const { L, a, plot, isDna } = this.geom;
     const x = e.offsetX;
     const y = e.offsetY;
     const inside = x >= plot.x0 && x <= plot.x1 && y >= plot.y0 - 22 && y <= plot.y1 + DELTA_H + 14;
     if (!inside) {
-      this.setHover(-1);
+      this.setHover(-1, -1, -1);
       return;
     }
     const i = L.iOf(x);
-    this.setHover(i < 0 ? -1 : a + i, x, y);
-  }
-
-  setHover(i, x, y) {
-    if (i === this.hover) return;
-    this.hover = i;
-    this.draw();
-    if (i < 0 || !this.steps[i]) {
-      this.tip.hidden = true;
-      if (this.onHover) this.onHover(-1);
+    if (i < 0) {
+      this.setHover(-1, -1, -1);
       return;
     }
-    this.tip.replaceChildren(...stepTip(this.steps[i]).filter(Boolean));
-    this.tip.hidden = false;
-    const { W, H } = this.geom;
-    const tw = this.tip.offsetWidth;
-    const th = this.tip.offsetHeight;
-    this.tip.style.left = clamp(x + 16 - (x + 16 + tw > W - 4 ? tw + 24 : 0), 4, Math.max(4, W - tw - 4)) + "px";
-    this.tip.style.top = clamp(y + 14, 4, Math.max(4, H - th - 4)) + "px";
-    if (this.onHover) this.onHover(i);
+    let blockIdx = -1;
+    let segIdx = -1;
+    if (isDna) {
+      const bar = L.bars[i];
+      // 稀疏柱图要求鼠标落在柱体附近才命中 DNA 块，避免空白区误触；密集柱图整槽可命中
+      const xHit = L.slot <= 36 || Math.abs(x - bar.cx) <= bar.w / 2 + 6;
+      if (bar && xHit && bar.segs.length > 0 && y >= bar.top - 2 && y <= plot.y1 + 1) {
+        const cy = clamp(y, bar.top, plot.y1);
+        segIdx = dnaSegmentAt(bar.segs, cy);
+        if (segIdx >= 0 && bar.segs[segIdx].idx >= 0) blockIdx = bar.segs[segIdx].idx;
+      }
+    }
+    this.setHover(a + i, blockIdx, segIdx, x, y);
+  }
+
+  setHover(i, blockIdx, segIdx, x, y) {
+    const changed = i !== this.hover || blockIdx !== this.hoverBlockIdx || segIdx !== this.hoverSegIdx;
+    this.hover = i;
+    this.hoverBlockIdx = blockIdx;
+    this.hoverSegIdx = segIdx;
+    if (changed) {
+      this.drawOverlay();
+      this.canvas.style.cursor = i >= 0 ? "pointer" : "";
+    }
+    if (i < 0 || !this.steps[i] || !this.geom) {
+      this.tip.hidden = true;
+      if (changed && this.onHover) this.onHover(-1);
+      return;
+    }
+    if (changed) {
+      const step = this.steps[i];
+      if (this.geom.isDna && blockIdx >= 0 && this.dna) {
+        const bar = this.geom.L.bars[i - this.geom.a];
+        const seg = bar && segIdx >= 0 ? bar.segs[segIdx] : null;
+        const entry = this.dna.catalog[blockIdx];
+        const occs = this.geom.L.occByIdx.get(blockIdx) || [];
+        const stats = dnaBlockStats(occs, this.geom.view);
+        this.tip.replaceChildren(...dnaBlockTip(step, entry, seg, stats).filter(Boolean));
+      } else {
+        this.tip.replaceChildren(...stepTip(step).filter(Boolean));
+      }
+      this.tip.hidden = false;
+      if (this.onHover) this.onHover(i);
+    }
+    if (x != null && y != null) {
+      const { W, H } = this.geom;
+      const tw = this.tip.offsetWidth;
+      const th = this.tip.offsetHeight;
+      this.tip.style.left = clamp(x + 16 - (x + 16 + tw > W - 4 ? tw + 24 : 0), 4, Math.max(4, W - tw - 4)) + "px";
+      this.tip.style.top = clamp(y + 14, 4, Math.max(4, H - th - 4)) + "px";
+    }
   }
 
   onKey(e) {
     const n = this.steps.length;
     if (!n) return;
     if (e.key === "Escape") {
-      this.setPinned(-1);
+      this.pinned = -1;
+      this.lockedBlockIdx = -1;
+      this.drawOverlay();
+      if (this.onPin) this.onPin(null, null);
+      return;
+    }
+    // DNA 模式下支持 ↑ / ↓ 在当前柱内逐个切换 DNA 块，方便定位极细的块
+    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && this.geom && this.geom.isDna) {
+      const targetStep = this.hover >= 0 ? this.hover : this.pinned >= 0 ? this.pinned : n - 1;
+      const bar = this.geom.L.bars[targetStep - this.geom.a];
+      if (!bar || !bar.segs.length) return;
+      e.preventDefault();
+      let nextSeg = this.hoverSegIdx;
+      if (nextSeg < 0 || targetStep !== this.hover) nextSeg = e.key === "ArrowUp" ? 0 : bar.segs.length - 1;
+      else nextSeg = clamp(nextSeg + (e.key === "ArrowUp" ? 1 : -1), 0, bar.segs.length - 1);
+      const seg = bar.segs[nextSeg];
+      this.setHover(targetStep, seg.idx, nextSeg, bar.cx, (seg.y0 + seg.y1) / 2);
       return;
     }
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -122,10 +266,11 @@ export class TimelineChart {
     const g = this.geom;
     if (g) {
       const bar = g.L.bars[next - g.a];
-      this.setHover(next, bar ? bar.cx : g.plot.x0, bar ? bar.top : g.plot.y0);
+      this.setHover(next, -1, -1, bar ? bar.cx : g.plot.x0, bar ? bar.top : g.plot.y0);
     }
   }
 
+  /** 重绘离屏底图层 + 叠加交互层（数据、范围、刻度、堆叠模式、主题或尺寸变化时调用） */
   draw() {
     const c = this.canvas;
     const W = Math.floor(c.clientWidth || 0);
@@ -138,13 +283,21 @@ export class TimelineChart {
       c.width = pw;
       c.height = ph;
     }
-    const g = c.getContext("2d");
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, W, H);
+    if (!this.baseCanvas) this.baseCanvas = document.createElement("canvas");
+    if (this.baseCanvas.width !== pw || this.baseCanvas.height !== ph) {
+      this.baseCanvas.width = pw;
+      this.baseCanvas.height = ph;
+    }
+
     const col = palette();
     const plot = { x0: PAD.l, x1: W - PAD.r, y0: PAD.t, y1: H - PAD.b };
     this.geom = null;
     this.tip.hidden = true;
+
+    const g = this.baseCanvas.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+
     const n = this.steps.length;
     if (n === 0) {
       g.fillStyle = col.fg2;
@@ -153,8 +306,10 @@ export class TimelineChart {
       g.textBaseline = "middle";
       g.fillText("还没有完成的步骤", W / 2, (plot.y0 + plot.y1) / 2);
       this.canvas.setAttribute("aria-label", "上下文时间线：还没有完成的步骤");
+      this.blitBase(W, H, dpr);
       return;
     }
+
     const [a, b] = this.window();
     const view = this.steps.slice(a, b + 1);
     const lim = this.limits || {};
@@ -164,17 +319,22 @@ export class TimelineChart {
     if (this.scaleMode === "limit" && lim.limit > 0) {
       scale = limitScale(lim.limit, 5);
     } else {
-      // 提示线、紧急线离数据不远时纳入纵轴，「还剩多少」一眼可见（太远就不纳入，免得柱子被压扁）
       let top = maxV * 1.12 || 1;
       if (lim.nudge > 0 && lim.nudge <= maxV * 1.3) top = Math.max(top, lim.nudge * 1.04);
       if (lim.emergency > 0 && lim.emergency <= maxV * 1.3) top = Math.max(top, lim.emergency * 1.04);
       scale = niceScale(top, 5);
     }
     const yMax = scale.max;
-    const L = barLayout(view, plot.x0, plot.x1, plot.y0, plot.y1, yMax);
-    this.geom = { L, a, b, plot, W, H };
+    const isDna = this.stackMode === "dna" && !!(this.dna && this.dna.steps.length === this.steps.length);
+    const dnaView = isDna ? this.dna.steps.slice(a, b + 1) : null;
+    const L = isDna
+      ? dnaBarLayout(view, dnaView, this.dna.catalog, plot.x0, plot.x1, plot.y0, plot.y1, yMax)
+      : barLayout(view, plot.x0, plot.x1, plot.y0, plot.y1, yMax);
+    this.geom = { L, a, b, view, plot, W, H, dpr, yMax, isDna, col };
+
     const yOf = (v) => plot.y1 - (v / yMax) * (plot.y1 - plot.y0);
 
+    // 纵轴网格与刻度
     g.font = "12px " + col.sans;
     g.textBaseline = "middle";
     g.lineWidth = 1;
@@ -190,6 +350,7 @@ export class TimelineChart {
       g.fillText(fmtK(t), plot.x0 - 8, y);
     }
 
+    // 提示线与紧急线
     const threshold = (v, color, label) => {
       if (!(v > 0) || v > yMax * 0.999) return;
       const y = Math.round(yOf(v)) + 0.5;
@@ -203,7 +364,6 @@ export class TimelineChart {
       g.restore();
       g.fillStyle = color;
       g.textAlign = "right";
-      // 标签默认画在线的上方；线太靠上时改画在下方，免得压到顶部的提示点和摘要块标记
       const above = y - plot.y0 > 26;
       g.textBaseline = above ? "bottom" : "top";
       g.fillText(label, plot.x1, above ? y - 4 : y + 4);
@@ -212,6 +372,7 @@ export class TimelineChart {
     threshold(lim.nudge, col.fg2, "提示线 " + fmtK(lim.nudge));
     threshold(lim.emergency, col.danger, "紧急线 " + fmtK(lim.emergency));
 
+    // 重置分隔线
     for (const bar of L.bars) {
       if (!(view[bar.i].events || []).some((e) => e.t === "reset")) continue;
       const x = Math.round(bar.cx) + 0.5;
@@ -225,35 +386,41 @@ export class TimelineChart {
       g.restore();
     }
 
-    if (this.pinned >= a && this.pinned <= b) {
-      const bar = L.bars[this.pinned - a];
-      if (bar) {
-        g.fillStyle = col.hoverBg;
-        g.fillRect(bar.x, plot.y0, bar.w, plot.y1 - plot.y0);
-      }
-    }
+    // 堆叠柱（DNA 纵轴顺序 或 类别汇总顺序）
+    const hasFolded = view.some((s) => s.est && s.est.folded > 0);
+    this.hatch = hasFolded ? hatchPattern(col.cat.foldedLine, col.cat.folded) : null;
+    const drawSeps = isDna && L.barW >= 3;
 
-    const hatch = view.some((s) => s.est && s.est.folded > 0) ? hatchPattern(col.cat.foldedLine, col.cat.folded) : null;
     for (const bar of L.bars) {
-      if (bar.segs.length) {
-        // 段与段之间用同一组整数边界，避免缩放下出现细缝
-        const bounds = [bar.segs[0].y1];
-        for (const seg of bar.segs) bounds.push(seg.y0);
-        for (let k = 0; k < bar.segs.length; k++) {
-          const yTop = Math.round(bounds[k + 1]);
-          const yBot = Math.round(bounds[k]);
-          if (yBot - yTop <= 0) continue;
-          g.fillStyle = bar.segs[k].cat === "folded" && hatch ? hatch : col.cat[bar.segs[k].cat] || col.cat.other;
-          g.fillRect(bar.x, yTop, bar.w, yBot - yTop);
+      const segs = bar.segs;
+      if (segs.length) {
+        // 用统一整数边界填柱，避免浮点缝隙；DNA 模式下对足够高的块画细分隔线呈现纵轴条纹质感
+        let prevY = Math.round(segs[0].y1);
+        for (let k = 0; k < segs.length; k++) {
+          const seg = segs[k];
+          const yTop = Math.round(seg.y0);
+          const yBot = prevY;
+          if (yBot - yTop > 0) {
+            g.fillStyle = seg.cat === "folded" && this.hatch ? this.hatch : col.cat[seg.cat] || col.cat.other;
+            g.fillRect(bar.x, yTop, bar.w, yBot - yTop);
+            if (drawSeps && yBot - yTop >= 3 && k < segs.length - 1) {
+              g.save();
+              g.fillStyle = col.surface;
+              g.globalAlpha = 0.42;
+              g.fillRect(bar.x, yTop, bar.w, 0.75);
+              g.restore();
+            }
+            prevY = yTop;
+          }
         }
       }
       if (view[bar.i].ccr > 0) {
-        // 这一步新折叠的工具结果：柱底一道绿边
         g.fillStyle = col.cat.foldedLine;
         g.fillRect(bar.x, plot.y1 - 3, bar.w, 3);
       }
     }
 
+    // 上游实报用量折线
     const pts = L.bars.filter((bar) => bar.actualY != null);
     if (pts.length) {
       g.strokeStyle = col.fg;
@@ -262,7 +429,6 @@ export class TimelineChart {
       g.beginPath();
       pts.forEach((bar, k) => (k ? g.lineTo(bar.cx, bar.actualY) : g.moveTo(bar.cx, bar.actualY)));
       g.stroke();
-      // 步数多、柱子细的时候只画线：圆点盖在细柱上会压过堆叠色
       if (L.slot >= 5) {
         for (const bar of pts) {
           g.fillStyle = col.fg;
@@ -274,6 +440,7 @@ export class TimelineChart {
       g.lineWidth = 1;
     }
 
+    // 顶部事件标记
     for (const bar of L.bars) {
       const s = view[bar.i];
       const has = (t) => (s.events || []).some((e) => e.t === t);
@@ -283,28 +450,7 @@ export class TimelineChart {
       if (has("expand")) triangle(g, bar.cx, MARK_Y, 5, col.cat.summary, false, true);
     }
 
-    if (this.pinned >= a && this.pinned <= b) {
-      const bar = L.bars[this.pinned - a];
-      if (bar) {
-        g.strokeStyle = col.accent;
-        g.lineWidth = 2;
-        g.strokeRect(bar.x - 1, plot.y0 - 1, bar.w + 2, plot.y1 - plot.y0 + 2);
-        g.lineWidth = 1;
-      }
-    }
-    if (this.hover >= a && this.hover <= b) {
-      const bar = L.bars[this.hover - a];
-      if (bar) {
-        const x = Math.round(bar.cx) + 0.5;
-        g.strokeStyle = col.fg3;
-        g.beginPath();
-        g.moveTo(x, plot.y0 - 20);
-        g.lineTo(x, plot.y1 + 10);
-        g.stroke();
-      }
-    }
-
-    // 增减条带：中线以上是增长，以下是回落
+    // 底部 Δ 增减条带
     const dy0 = plot.y1 + 14;
     const dyMid = dy0 + DELTA_H / 2;
     g.fillStyle = col.fg2;
@@ -332,6 +478,7 @@ export class TimelineChart {
     g.lineTo(plot.x1, Math.round(dyMid) + 0.5);
     g.stroke();
 
+    // 横轴步号
     g.fillStyle = col.fg2;
     g.textAlign = "center";
     const stride = stepLabelStride(view.length, L.slot);
@@ -341,8 +488,170 @@ export class TimelineChart {
     }
     this.canvas.setAttribute(
       "aria-label",
-      "上下文时间线：共 " + n + " 步，显示第 " + view[0].seq + " 到 " + view[view.length - 1].seq + " 步",
+      "上下文时间线（" + (isDna ? "纵轴 DNA" : "按类别堆叠") + "）：共 " + n + " 步，显示第 " + view[0].seq + " 到 " + view[view.length - 1].seq + " 步",
     );
+
+    this.drawOverlay();
+  }
+
+  blitBase(W, H, dpr) {
+    const g = this.canvas.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+    if (this.baseCanvas) g.drawImage(this.baseCanvas, 0, 0, W, H);
+    return g;
+  }
+
+  /** 叠加交互层（< 1ms）：复制底图 → DNA 跨柱同块高亮 + 轨迹带 → 固定柱 / 悬停准线 */
+  drawOverlay() {
+    if (!this.geom) return;
+    const { L, a, b, plot, W, H, dpr, isDna, col } = this.geom;
+    const g = this.blitBase(W, H, dpr);
+
+    // 固定柱背景带（放在底图之上、高亮块之下，避免遮盖文字）
+    if (this.pinned >= a && this.pinned <= b) {
+      const bar = L.bars[this.pinned - a];
+      if (bar) {
+        g.save();
+        g.fillStyle = col.hoverBg;
+        g.globalAlpha = 0.5;
+        g.fillRect(bar.x, plot.y0, bar.w, plot.y1 - plot.y0);
+        g.restore();
+      }
+    }
+
+    const activeIdx = isDna ? (this.hoverBlockIdx >= 0 ? this.hoverBlockIdx : this.lockedBlockIdx) : -1;
+
+    if (activeIdx >= 0) {
+      const occs = L.occByIdx.get(activeIdx) || [];
+      if (occs.length > 0) {
+        // 1. 柔化全部柱子的非匹配区域，保留网格、坐标轴与实报折线清晰度
+        g.save();
+        g.fillStyle = col.surface;
+        g.globalAlpha = 0.64;
+        for (const bar of L.bars) {
+          if (bar.segs.length === 0) continue;
+          g.fillRect(bar.x - 0.5, bar.top - 0.5, bar.w + 1, plot.y1 - bar.top + 1);
+        }
+        g.restore();
+
+        // 计算每个匹配块的可视纵坐标范围（薄块至少抬高到 MIN_HIGHLIGHT_H）
+        const rects = occs.map((occ) => {
+          const bar = L.bars[occ.barIdx];
+          const rawH = Math.max(0, occ.y1 - occ.y0);
+          const hgt = Math.max(MIN_HIGHLIGHT_H, rawH);
+          const mid = (occ.y0 + occ.y1) / 2;
+          const ry0 = clamp(mid - hgt / 2, plot.y0, plot.y1 - hgt);
+          const ry1 = ry0 + hgt;
+          return { occ, bar, ry0, ry1, hgt };
+        });
+
+        // 2. 跨柱轨迹带：相邻柱同块之间画半透明连带（一眼看出水平对齐还是向下错位）
+        if (rects.length > 1) {
+          g.save();
+          for (let k = 1; k < rects.length; k++) {
+            const p = rects[k - 1];
+            const q = rects[k];
+            const color = col.cat[q.occ.cat] || col.cat.other;
+            const px = p.bar.x + p.bar.w;
+            const qx = q.bar.x;
+            if (q.occ.barIdx === p.occ.barIdx + 1) {
+              if (qx > px + 0.2) {
+                g.fillStyle = color;
+                g.globalAlpha = 0.24;
+                g.beginPath();
+                g.moveTo(px, p.ry0);
+                g.lineTo(qx, q.ry0);
+                g.lineTo(qx, q.ry1);
+                g.lineTo(px, p.ry1);
+                g.closePath();
+                g.fill();
+              }
+              // 上下缘细轨迹线：即使密集无缝也能看出块顶与块底的走向
+              g.strokeStyle = color;
+              g.globalAlpha = 0.6;
+              g.lineWidth = 1;
+              g.beginPath();
+              g.moveTo(p.bar.cx, p.ry0);
+              g.lineTo(q.bar.cx, q.ry0);
+              g.moveTo(p.bar.cx, p.ry1);
+              g.lineTo(q.bar.cx, q.ry1);
+              g.stroke();
+            } else {
+              // 中途消失后再次出现（如展开块）：虚线连接中心
+              g.save();
+              g.strokeStyle = color;
+              g.globalAlpha = 0.7;
+              g.setLineDash([3, 3]);
+              g.lineWidth = 1.2;
+              g.beginPath();
+              g.moveTo(px, (p.ry0 + p.ry1) / 2);
+              g.lineTo(qx, (q.ry0 + q.ry1) / 2);
+              g.stroke();
+              g.restore();
+            }
+          }
+          g.restore();
+        }
+
+        // 3. 在每一根包含该块的柱子上以高饱和度与高对比描边突出显示该块
+        const dense = L.barW < 4;
+        for (const { occ, bar, ry0, hgt } of rects) {
+          const isCurrentBar = a + occ.barIdx === this.hover || (this.hoverBlockIdx < 0 && a + occ.barIdx === this.pinned);
+          const rx = dense ? bar.x - 0.5 : bar.x;
+          const rw = dense ? bar.w + 1 : bar.w;
+
+          g.fillStyle = occ.cat === "folded" && this.hatch ? this.hatch : col.cat[occ.cat] || col.cat.other;
+          g.fillRect(rx, ry0, rw, hgt);
+
+          if (!dense) {
+            // 外圈浅底光晕 + 高对比边框，亮暗主题下均锐利可辨
+            g.strokeStyle = col.surface;
+            g.lineWidth = isCurrentBar ? 3.2 : 2.2;
+            g.strokeRect(rx - 0.5, ry0 - 0.5, rw + 1, hgt + 1);
+            g.strokeStyle = isCurrentBar ? col.accent : col.fg;
+            g.lineWidth = isCurrentBar ? 2 : 1.25;
+            g.strokeRect(rx - 0.5, ry0 - 0.5, rw + 1, hgt + 1);
+          } else {
+            // 超密集柱图：上下缘高亮线 + 当前柱强调框
+            g.fillStyle = isCurrentBar ? col.accent : col.fg;
+            g.fillRect(rx, ry0 - 1, rw, 1);
+            g.fillRect(rx, ry0 + hgt, rw, 1);
+            if (isCurrentBar) {
+              g.strokeStyle = col.accent;
+              g.lineWidth = 1.8;
+              g.strokeRect(rx - 1, ry0 - 1, rw + 2, hgt + 2);
+            }
+          }
+        }
+        g.lineWidth = 1;
+      }
+    }
+
+    // 固定柱边框
+    if (this.pinned >= a && this.pinned <= b) {
+      const bar = L.bars[this.pinned - a];
+      if (bar) {
+        g.strokeStyle = col.accent;
+        g.lineWidth = 2;
+        g.strokeRect(bar.x - 1, plot.y0 - 1, bar.w + 2, plot.y1 - plot.y0 + 2);
+        g.lineWidth = 1;
+      }
+    }
+
+    // 悬停竖向准线
+    if (this.hover >= a && this.hover <= b) {
+      const bar = L.bars[this.hover - a];
+      if (bar) {
+        const x = Math.round(bar.cx) + 0.5;
+        g.strokeStyle = col.fg3;
+        g.lineWidth = 1;
+        g.beginPath();
+        g.moveTo(x, plot.y0 - 20);
+        g.lineTo(x, plot.y1 + 10);
+        g.stroke();
+      }
+    }
   }
 
   destroy() {
@@ -350,7 +659,85 @@ export class TimelineChart {
   }
 }
 
-/** 悬停卡片：这一步的估算、实报、类别明细与事件 */
+/** 生成 DNA 块的短标题（供悬停提示与固定步明细共用） */
+export function dnaBlockTitle(entry, cat) {
+  if (!entry) return CAT_LABEL[cat] || "未知块";
+  const c = cat || entry.cat;
+  if (entry.key === "sys") return "系统提示（固定前缀）";
+  if (entry.key === "tools") return "工具声明（固定前缀）";
+  if (entry.key === "nudge") return "压缩提示（Nudge）";
+  if (entry.blockId) {
+    const range = entry.ref && entry.to ? entry.ref + "–" + entry.to : "";
+    return "摘要块 " + entry.blockId + "（T" + (entry.tier || 1) + (range ? " · " + range : "") + "）";
+  }
+  const base = CAT_LABEL[c] || c;
+  const tool = entry.tool ? " · " + shortName(entry.tool) : entry.what ? " · " + shortName(entry.what) : "";
+  const op = entry.opaque ? " · " + entry.opaque : "";
+  const prefix = entry.ref ? entry.ref + " · " : "";
+  return prefix + base + tool + op;
+}
+
+/** 悬停具体 DNA 块时的组合提示卡：上方高亮当前块与跨柱稳定性，下方附该步概览 */
+function dnaBlockTip(s, entry, seg, stats) {
+  const cat = seg ? seg.cat : entry ? entry.cat : "other";
+  const estTotal = s.estTotal || sumValues(s.est || {});
+  const tok = seg ? seg.v : 0;
+  const posText = seg ? "位于 " + fmtK(seg.startTok) + "–" + fmtK(seg.endTok) : "";
+  const origText = seg && seg.folded && entry && entry.orig ? "（原文 " + fmtInt(entry.orig) + "）" : "";
+
+  let spanText = "";
+  let alignBadge = null;
+  if (stats) {
+    spanText =
+      stats.count === 1
+        ? "仅出现在第 " + stats.firstSeq + " 步"
+        : "第 " + stats.firstSeq + "–" + stats.lastSeq + " 步（共 " + stats.count + " 柱" + (stats.contiguous ? "" : "，含中断") + "）";
+    if (stats.count > 1) {
+      if (stats.offsetDrift === 0) {
+        alignBadge = h("span", { class: "dna-badge is-ok", text: "前缀对齐 ✓" });
+      } else if (stats.offsetDrift <= 200) {
+        alignBadge = h("span", { class: "dna-badge", text: "偏移 ±" + fmtInt(stats.offsetDrift) });
+      } else {
+        alignBadge = h("span", { class: "dna-badge is-warn", text: "位移 Δ " + fmtK(stats.offsetDrift) });
+      }
+    }
+  }
+  const foldShiftText =
+    stats && stats.hasFoldTransition
+      ? "含折叠状态变化：未折 " + stats.rawSteps + " 步 / 已折 " + stats.foldedSteps + " 步"
+      : "";
+
+  let usage;
+  if (s.usage && s.usage.input) usage = "实报 " + fmtInt(s.usage.input);
+  else if (s.abandoned) usage = "无响应";
+  else usage = "实报待回填";
+
+  const events = (s.events || [])
+    .map((e) => eventLabel(e))
+    .filter(Boolean)
+    .join("；");
+
+  return [
+    h(
+      "div",
+      { class: "tip-dna" },
+      h(
+        "div",
+        { class: "tip-dna-head" },
+        h("span", { class: "sw", style: { background: "var(--cat-" + cat + ")" } }),
+        h("span", { class: "tip-dna-title", text: dnaBlockTitle(entry, cat) }),
+      ),
+      h("div", { class: "tip-meta", text: fmtInt(tok) + " tok" + origText + (posText ? " · " + posText : "") }),
+      spanText ? h("div", { class: "tip-dna-span" }, h("span", { text: spanText }), alignBadge) : null,
+      foldShiftText ? h("div", { class: "tip-dna-shift", text: foldShiftText }) : null,
+      entry && entry.preview ? h("div", { class: "tip-preview", text: entry.preview }) : null,
+    ),
+    h("div", { class: "tip-step-sub", text: "第 " + s.seq + " 步 · " + fmtTime(s.at) + " · 估算 " + fmtInt(estTotal) + " · " + usage }),
+    events ? h("div", { class: "tip-events", text: events }) : null,
+  ];
+}
+
+/** 悬停柱空白区或类别模式下的步概览提示卡 */
 function stepTip(s) {
   const est = s.est || {};
   const rows = catTotals(est);
