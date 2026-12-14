@@ -145,16 +145,17 @@ test("端到端：网关建立会话 → acp_status → compress 写回 → 下�
   assert.match(status.text, /ACP Status:/);
   assert.match(status.text, /FRONTIER/);
 
-  // 严格前沿追加：只折部分区间（留尾）会被拒绝且状态不变
+  // 严格前沿追加：只折部分区间（留尾）会被拒绝且状态不变。
+  // 内核默认保留最近 3 步（结尾的 "done" 与第 59、60 轮，m00117–m00121），前沿是 m00001–m00116
   const before = readState(data).blocks.length;
   const snapBefore = fs.readFileSync(fileIn(data, "sessions", SESSION, "state.json"), "utf8");
   const partial = await call(handler, "compress", { content: "m00001–m00040 早期调研\n- 试图部分折叠" + "\n- 细节".repeat(12) });
   assert.equal(partial.ok, false, "前沿追加模式应拒绝留尾的局部折叠");
-  assert.match(partial.text, /ENTIRE frontier range m00001–m00121/);
+  assert.match(partial.text, /ENTIRE frontier range m00001–m00116/);
   assert.equal(fs.readFileSync(fileIn(data, "sessions", SESSION, "state.json"), "utf8"), snapBefore, "局部拒绝不改状态");
 
-  // compress：覆盖全部前沿（m00001–m00121）
-  const c = await call(handler, "compress", { content: "m00001–m00121 早期调研\n- 用户要做的东西\n- 试过什么\n- 结论" + "\n- 细节".repeat(12) });
+  // compress：覆盖全部前沿（m00001–m00116），最近 3 步留着不折
+  const c = await call(handler, "compress", { content: "m00001–m00116 早期调研\n- 用户要做的东西\n- 试过什么\n- 结论" + "\n- 细节".repeat(12) });
   assert.equal(c.ok, true, c.text);
   assert.match(c.text, /1 block\(s\)/);
   const st = readState(data);
@@ -172,7 +173,7 @@ test("端到端：网关建立会话 → acp_status → compress 写回 → 下�
 
   // 拒绝：摘要过短 → 状态不变
   const snapshot = fs.readFileSync(fileIn(data, "sessions", SESSION, "state.json"), "utf8");
-  const bad = await call(handler, "compress", { content: "m00001–m00121\nshort" });
+  const bad = await call(handler, "compress", { content: "m00001–m00116\nshort" });
   assert.equal(bad.ok, false);
   assert.match(bad.text, /Summary too short/);
   assert.equal(fs.readFileSync(fileIn(data, "sessions", SESSION, "state.json"), "utf8"), snapshot, "失败不改状态");
@@ -212,16 +213,16 @@ test("端到端：用块 id 做边界的 compress 把两个连续追加的 T1 �
   resetKernelCache();
   const o = optsMod.resolveOptions({ archiveDir: fileIn(data, "archive"), sessionsDir: fileIn(data, "sessions"), kernelDir: fileIn(data, "kernel") });
   const ctx = { agent: "zcode", protocol: "anthropic", model: "zhipu/glm-5.4", session: SESSION };
-  // 阶段 1：30 轮对话 → 折叠全部前沿成 b1
+  // 阶段 1：30 轮对话 → 折叠全部前沿成 b1（最近 3 步 m00057–m00061 留着）
   const b = body(30, 900);
   assert.ok(gw.runSummaryRequest({ body: b, ctx, o, protocol: "anthropic", pluginDir: GATEWAY }));
   const handler = createHandler();
-  const c1 = await call(handler, "compress", { content: "m00001–m00061 登录态排查\n- 复现与定位\n- 结论" + "\n- 细节".repeat(12) });
+  const c1 = await call(handler, "compress", { content: "m00001–m00056 登录态排查\n- 复现与定位\n- 结论" + "\n- 细节".repeat(12) });
   assert.equal(c1.ok, true, c1.text);
-  // 阶段 2：继续追加 30 轮 → 折叠新增全部前沿成 b2
+  // 阶段 2：继续追加 30 轮 → 折叠新增全部前沿成 b2（上一轮留下的 m00057 起并入；新的最近 3 步 m00119–m00123 留着）
   moreRounds(b, 30, 900, "next phase");
   assert.ok(gw.runSummaryRequest({ body: b, ctx, o, protocol: "anthropic", pluginDir: GATEWAY }));
-  const c2 = await call(handler, "compress", { content: "m00062–m00123 导出超时排查\n- 复现与定位\n- 结论" + "\n- 细节".repeat(12) });
+  const c2 = await call(handler, "compress", { content: "m00057–m00118 导出超时排查\n- 复现与定位\n- 结论" + "\n- 细节".repeat(12) });
   assert.equal(c2.ok, true, c2.text);
   assert.deepEqual(
     readState(data).blocks.map((x) => x.tier),
