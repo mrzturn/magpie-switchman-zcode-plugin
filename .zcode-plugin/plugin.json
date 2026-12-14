@@ -1,7 +1,11 @@
 {
   "name": "switchman",
-  "version": "0.1.0",
-  "description": "Switchman for ZCode：注册 compress / decompress / search_context / acp_status 四个工具，配合 magpie 网关插件 magpie-switchman 让模型自己写摘要、分层压缩上下文（策略取自 billion-context）",
+  "version": "0.2.0",
+  "description": "Switchman for ZCode：注册 compress / decompress / search_context / acp_status 四个工具，配合 magpie 网关插件 magpie-switchman 让模型自己写摘要、分层压缩上下文（策略取自 billion-context）；会话侧栏里的「上下文 DNA」面板实时显示上下文的组成、每一步的时间线、折叠块和发生的事件",
+  "description_i18n": {
+    "en": "Switchman for ZCode registers compress / decompress / search_context / acp_status so the model summarizes its own spent context in tiers, together with the magpie gateway plugin magpie-switchman. The Context DNA side panel shows what the context is made of, a per-step timeline, the summary blocks and what happened.",
+    "zh-CN": "Switchman for ZCode：注册 compress / decompress / search_context / acp_status 四个工具，配合 magpie 网关插件 magpie-switchman 让模型自己写摘要、分层压缩上下文（策略取自 billion-context）；会话侧栏里的「上下文 DNA」面板实时显示上下文的组成、每一步的时间线、折叠块和发生的事件"
+  },
   "author": {
     "name": "mrzturn"
   },
@@ -14,5 +18,20 @@
       "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/server.mjs"],
       "alwaysLoad": true
     }
+  },
+  "ui": {
+    "surfaces": [
+      {
+        "id": "context-dna",
+        "title": {
+          "zh-CN": "上下文 DNA",
+          "en-US": "Context DNA"
+        },
+        "icon": "layers",
+        "server": "switchman",
+        "resourceUri": "ui://switchman/panel.html",
+        "availability": "session"
+      }
+    ]
   }
 }

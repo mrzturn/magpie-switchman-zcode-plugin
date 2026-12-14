@@ -6,6 +6,7 @@
 - `decompress` — 取回被折叠的原文（只读，不改动对话）
 - `search_context` — 在压缩块的摘要和被折原文里按关键词找
 - `acp_status` — 上下文用量与当前可压缩的范围
+- **上下文 DNA 面板** — 侧栏里的图表：当前上下文由什么组成、每一步的用量、什么时候折叠、折叠块里是什么
 
 ## 两个项目各管什么
 
@@ -14,20 +15,23 @@
 ```
 ZCode ──请求──▶ magpie 网关（magpie-switchman）
                  │  每个请求：分配消息 ref → 把已折进块里的旧历史换成摘要 → 到时机在末尾追加 nudge
-                 │  落盘：状态 / 消息库 / 实测 token 数        ◀── 共享目录 ──▶
+                 │  落盘：状态 / 消息库 / 实测 token 数 / 每步明细   ◀── 共享目录 ──▶
                  ▼                                             ~/.config/magpie/switchman/
               上游模型
                  │  看见 <acp>m00042</acp> 标签、摘要块、nudge
                  ▼  发起 compress 调用
 ZCode ──▶ 本插件的 MCP 服务
             用 _meta.session_id 找到同一个会话 → 加载网关发布的同一份内核 → 执行 → 写回状态
+ZCode ──▶ 本插件的侧栏面板（MCP App）
+            读共享目录里的每步明细与逐条估算 → 画出上下文 DNA
 ```
 
 | | magpie-switchman（网关插件） | magpie-switchman-zcode-plugin（本插件） |
 |---|---|---|
-| 角色 | 状态与消息库的拥有者、每请求的视图改写 | 工具注册与执行 |
+| 角色 | 状态与消息库的拥有者、每请求的视图改写 | 工具注册与执行、上下文 DNA 面板 |
 | 摘要内核 | 源码在这里，并发布到共享目录 | 从共享目录加载，同一份代码 |
-| 什么时候运行 | 每个请求、每个响应 | 模型调用工具时 |
+| 每步明细 | 每个请求写一行 `turns.jsonl`（逐类估算、块清单、折叠、事件），响应回来后补上实报 token | 读出来画时间线与事件 |
+| 什么时候运行 | 每个请求、每个响应 | 模型调用工具时；面板打开时 |
 
 两边靠两样东西对上：**会话 id**（网关拿 `ctx.session`，插件拿 MCP 调用 `_meta.session_id` 去掉 `sess_` 前缀）和**共享目录**（网关写、插件读）。
 
@@ -72,7 +76,7 @@ zcode plugins list | grep -A3 switchman@switchman     # 应看到 mcp: plugin:sw
 
 在 ZCode 4.2.0 / CLI 0.18.4 上开发与实测。ZCode 会把插件拷贝到它自己的缓存目录，所以装完后改源码需要重新安装（`zcode plugins update`，或先卸载再安装）。
 
-插件没有任何依赖，只需要 `node`（18+）在 PATH 上——与其它 ZCode 插件一致。
+插件运行时没有任何依赖，只需要 `node`（18+）在 PATH 上——与其它 ZCode 插件一致。面板页面 `ui/panel.html` 是已经构建好的单文件，装完即用；只有改面板源码时才需要开发依赖（见「开发」）。
 
 ## 它是怎么工作的
 
@@ -90,6 +94,25 @@ zcode plugins list | grep -A3 switchman@switchman     # 应看到 mcp: plugin:sw
 - 结尾至少 3 条消息且累计 5,000 token 以内是保护区，用户最后一条消息、首条消息也从不折。
 - 折叠必须明显更省：原文不足 5,000 字符的范围会被拒绝；摘要过短或过长也会被拒绝，并说明原因。
 - 历史被客户端重写（它自己做了压缩、用户回退）时，旧的编号全部作废，会话状态从头建立。
+
+## 上下文 DNA 面板
+
+新会话里，侧栏的「上下文 DNA」图标（分层图标）点开就是面板。它回答三个问题：**现在的上下文由什么组成、每一步用了多少、什么时候折叠了什么**。
+
+| 标签 | 内容 |
+|---|---|
+| **总览** | 当前上下文的总量与占上限的比例；按上限缩放的组成条（系统提示、工具声明、摘要块、用户消息、助手回复、模型推理、工具调用、工具结果、已折叠结果…），标出提示线与紧急线；**阅读顺序条带**——模型这次看到的内容从左到右铺开，每一段的宽度与 token 数成正比，点一段读到原文；内核此刻的判断（可压缩原文、待蒸馏、自上次提示以来的增长）；折叠块谱系（范围、消息数、原文 → 摘要的 token 数与压缩比，点开读摘要全文和被折叠的消息） |
+| **时间线** | 每个完成的请求一根堆叠柱，颜色与总览一致；折线是上游实报的提示大小，压缩处能看到回落；柱顶的点是内核提示压缩的时刻，三角是生成摘要块的时刻。点一根柱看这一步的完整拆分 |
+| **条目** | 视图里的每一条：ref、类别、工具名、token 数；可按类别筛选、搜索、展开原文 |
+| **事件** | 生成摘要块、蒸馏、展开、内核提示、工具结果折叠，最新的在最前 |
+
+**数字的口径**：
+
+- 总量优先用**上游实报**（响应里的 usage）。类别拆分是内核按字符密度逐条**估算**的——上游只报总数，不报拆分。面板取最近 5 步「实报 ÷ 估算」的中位数做**校准系数**，让拆分的合计对得上实报；主数字与副行里都会写明当前是实报还是校准过的估算。
+- 实报对应的是**那一步请求**的提示大小；当前视图比它多出最后一步的回复，这一部分只能估算。图片、文档这类不透明块按字符量不出 token，实报会更高，面板会注明。
+- 面板每 1.5 秒看一眼会话目录，有变化才重算。
+
+数据来自网关写的每步明细（`<会话目录>/turns.jsonl`）。升级之前的老会话没有明细，时间线上只能显示每步的总量。
 
 ## 工具
 
@@ -129,9 +152,16 @@ switchman zcode/anthropic [acp] ctx 155K/500K (31%, usage) · growth 25.1K/22.5K
 
 `growth` 是距上次锚点的增长、`T1` 是当前可压缩的原文量；`nudge T1` 表示这一轮追加了压缩提示。
 
+面板：
+
+- 侧栏里没有「上下文 DNA」图标：插件要更新到 0.2.0 以上，并且开一个**新会话**（侧栏面板的声明只对新会话生效）。
+- 显示「这个会话还没有经过网关」或「压缩内核还没发布」：原因同上面两条工具报错，在会话里发一条消息再点「重试」。
+- 时间线上老会话只有总量、没有拆分：每步明细是 0.2.0 起网关才写的，新请求一来就有了。
+- 模型连续调用 `compress` 失败、返回「That is a retired compress call…」：它照抄了历史调用里的占位文本。0.2.0 起内核会直接指出这一点，并在历史调用里保留范围头的写法，照着最新的例子写即可。
+
 ## 隐私
 
-插件不额外保存任何数据。它读的是网关写下的会话数据，其中 `messages.jsonl` 是**对话原文**（权限 0600），用来支持取回与检索；7 天没有活动的会话目录会被网关清理。不需要摘要功能时，在网关侧设 `summaries: false`，或直接停用本插件。
+插件不额外保存任何数据。它读的是网关写下的会话数据，其中 `messages.jsonl` 是**对话原文**（权限 0600），用来支持取回与检索；`turns.jsonl` 是每步的 token 拆分与事件（不含正文）；7 天没有活动的会话目录会被网关清理。面板里的原文只在展开某一条时读取，不离开本机。不需要摘要功能时，在网关侧设 `summaries: false`，或直接停用本插件。
 
 ## 与 bili 的差别
 
@@ -142,19 +172,32 @@ switchman zcode/anthropic [acp] ctx 155K/500K (31%, usage) · growth 25.1K/22.5K
 ## 开发
 
 ```sh
-npm test      # 9 个用例：会话绑定、内核未发布兜底、alwaysLoad 清单校验、与网关的真实联调
+npm test          # 47 个用例：会话绑定、协议、面板数据层、与网关的真实联调、面板纯逻辑、清单一致性
+npm run build     # 改了 ui/ 之后重新打包 ui/panel.html（单文件，内联 ext-apps）
+npm run preview   # 用真实会话数据生成一个可以单独打开的预览页：npm run preview -- <会话 key> <输出路径>
 ```
+
+开发依赖只有 `esbuild` 与官方的 `@modelcontextprotocol/ext-apps`（版本钉在 lockfile 里）；运行时零依赖。
 
 | 文件 | 职责 |
 |---|---|
-| `mcp/server.mjs` | MCP stdio 服务：JSON-RPC、串行分发、协议探测 |
+| `mcp/server.mjs` | MCP stdio 服务：JSON-RPC、串行分发、协议探测、面板资源与订阅通知 |
 | `lib/handle.mjs` | 工具执行：定位会话 → 打开会话 → 调内核 → 写回 |
 | `lib/kernel.mjs` | 找到并加载网关发布的内核 |
 | `lib/session.mjs` | 读会话数据、原子写回状态 |
+| `lib/turns.mjs` | 读每步明细 `turns.jsonl`，整理成时间线与事件 |
+| `lib/sessions.mjs` | 列出共享目录里的会话（最近活跃在前） |
+| `lib/snapshot.mjs` | 把会话数据投影成面板用的快照：组成、阅读顺序、块谱系、水位校准 |
+| `lib/panel.mjs` | 面板的后端：会话绑定、资源路由、按文件指纹缓存快照 |
 | `lib/tools-fallback.mjs` | 内核还没发布时用的工具定义（名称与参数形状须与内核一致，有测试把关） |
+| `ui/src/` | 面板源码：`main.js` 入口与状态，`overview.js` / `timelineview.js` / `listviews.js` 三个标签，`strip.js` / `timeline.js` 两张 canvas 图，其余是不碰 DOM 的纯逻辑（有单测） |
+| `scripts/build.mjs` | 用 esbuild 把 `ui/src` 打包并内联进 `ui/panel.html` |
+| `scripts/preview.mjs` | 生成带真实数据的预览页（面板检测到 `window.__SWITCHMAN_PREVIEW__` 就不连宿主） |
+
+ZCode 会把插件拷贝到缓存目录（`~/.zcode/cli/plugins/cache/<市场>/<插件>/<版本>/`），未提交的改动 `zcode plugins update` 拿不到；本地调试可以直接把工作树同步进这个目录，然后开新会话。
 
 ---
 
 ## English
 
-Switchman for ZCode registers `compress` / `decompress` / `search_context` / `acp_status` so the model can summarize its own spent context in tiers (T1 raw → T2 distilled → T3 condensed), with the same trigger thresholds as billion-context: a T1 nudge fires once growth since the last anchor reaches 22,500 tokens and at least 50,000 tokens are compressible; pressure bands at 75% / 95% of the window. The gateway plugin [magpie-switchman](https://github.com/mrzturn/magpie-switchman) owns per-session state, rewrites each request (refs, summaries, nudge) and publishes the kernel; this plugin binds each tool call to the same session through `_meta.session_id`, runs the same kernel and writes the new state back. Zero dependencies; needs `node` 18+ and a ZCode new session after install.
+Switchman for ZCode registers `compress` / `decompress` / `search_context` / `acp_status` so the model can summarize its own spent context in tiers (T1 raw → T2 distilled → T3 condensed), with the same trigger thresholds as billion-context: a T1 nudge fires once growth since the last anchor reaches 22,500 tokens and at least 50,000 tokens are compressible; pressure bands at 75% / 95% of the window. The gateway plugin [magpie-switchman](https://github.com/mrzturn/magpie-switchman) owns per-session state, rewrites each request (refs, summaries, nudge) and publishes the kernel; this plugin binds each tool call to the same session through `_meta.session_id`, runs the same kernel and writes the new state back. Since 0.2.0 it also ships a sidebar panel ("Context DNA", an MCP App): current composition, a reading-order strip of what the model sees, a per-request stacked timeline with provider-reported token counts, fold blocks with their summaries, and an event log — built from the per-step journal the gateway writes and the same kernel's per-item token census. Runtime has zero dependencies; needs `node` 18+ and a ZCode new session after install.

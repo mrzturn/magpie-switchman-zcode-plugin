@@ -1,7 +1,7 @@
 {
   "name": "magpie-switchman-zcode-plugin",
-  "version": "0.1.0",
-  "description": "Switchman for ZCode：注册上下文压缩工具，配合 magpie 网关插件 magpie-switchman 让模型自己写摘要、分层压缩上下文",
+  "version": "0.2.0",
+  "description": "Switchman for ZCode：注册上下文压缩工具，配合 magpie 网关插件 magpie-switchman 让模型自己写摘要、分层压缩上下文；带一个「上下文 DNA」会话侧栏面板",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -10,6 +10,12 @@
   },
   "scripts": {
     "test": "node --test test/",
+    "build": "node scripts/build.mjs",
+    "preview": "node scripts/preview.mjs",
     "start": "node mcp/server.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "2.0.4",
+    "esbuild": "0.28.2"
   }
 }

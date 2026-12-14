@@ -4,8 +4,8 @@
     {
       "name": "switchman",
       "source": ".",
-      "version": "0.1.0",
-      "description": "Switchman for ZCode：注册 compress / decompress / search_context / acp_status，配合 magpie 网关插件让模型自己写摘要、分层压缩上下文",
+      "version": "0.2.0",
+      "description": "Switchman for ZCode：注册 compress / decompress / search_context / acp_status，配合 magpie 网关插件让模型自己写摘要、分层压缩上下文；会话侧栏里的「上下文 DNA」面板实时显示上下文组成、每一步的时间线与折叠块",
       "displayName": "Switchman",
       "author": { "name": "mrzturn" },
       "license": "MIT",
